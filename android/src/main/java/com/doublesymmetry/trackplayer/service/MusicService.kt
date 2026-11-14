@@ -61,6 +61,7 @@ import com.doublesymmetry.trackplayer.module.MusicEvents.Companion.METADATA_PAYL
 import com.doublesymmetry.trackplayer.R as TrackPlayerR
 import com.doublesymmetry.trackplayer.utils.AppForegroundTracker
 import com.doublesymmetry.trackplayer.utils.AutoConnectionDetector
+import com.doublesymmetry.trackplayer.utils.PendingRemoteRequest
 import com.doublesymmetry.trackplayer.utils.BundleUtils
 import com.doublesymmetry.trackplayer.utils.BundleUtils.setRating
 import com.doublesymmetry.trackplayer.utils.CoilBitmapLoader
@@ -1575,10 +1576,8 @@ class MusicService : HeadlessJsMediaService() {
                     }
 
                     is MediaSessionCallback.PLAY_FROM_ID -> {
-                        Bundle().apply {
-                            putString("id", it.mediaId)
-                            emit(MusicEvents.BUTTON_PLAY_FROM_ID, this)
-                        }
+                        val request = Bundle().apply { putString("id", it.mediaId) }
+                        emit(MusicEvents.BUTTON_PLAY_FROM_ID, PendingRemoteRequest.record(MusicEvents.BUTTON_PLAY_FROM_ID, request))
                     }
                     is MediaSessionCallback.CUSTOMACTION -> {
                         when (it.customAction) {
@@ -2453,14 +2452,14 @@ class MusicService : HeadlessJsMediaService() {
             if (mediaItems.isEmpty()) {
                 return Futures.immediateFailedFuture(UnsupportedOperationException("no media items"))
             }
+            // Kept as well as emitted (PendingRemoteRequest): one that starts the
+            // process comes before any JS can hear it.
             if (mediaItems[0].requestMetadata.searchQuery == null) {
-                emit(MusicEvents.BUTTON_PLAY_FROM_ID, Bundle().apply {
-                    putString("id", mediaItems[0].mediaId)
-                })
+                val request = Bundle().apply { putString("id", mediaItems[0].mediaId) }
+                emit(MusicEvents.BUTTON_PLAY_FROM_ID, PendingRemoteRequest.record(MusicEvents.BUTTON_PLAY_FROM_ID, request))
             } else {
-                emit(MusicEvents.BUTTON_PLAY_FROM_SEARCH, Bundle().apply {
-                    putString("query", mediaItems[0].requestMetadata.searchQuery)
-                })
+                val request = Bundle().apply { putString("query", mediaItems[0].requestMetadata.searchQuery) }
+                emit(MusicEvents.BUTTON_PLAY_FROM_SEARCH, PendingRemoteRequest.record(MusicEvents.BUTTON_PLAY_FROM_SEARCH, request))
             }
             return super.onSetMediaItems(
                 mediaSession,
@@ -2496,14 +2495,16 @@ class MusicService : HeadlessJsMediaService() {
             controller: MediaSession.ControllerInfo
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
             Timber.tag("APM").d("triggered onPlaybackResumption")
+            // Kept for JS either way (PendingRemoteRequest): with the player not
+            // set up yet, there is no JS to hear it at all.
+            val request = PendingRemoteRequest.record(MusicEvents.PLAYBACK_RESUME, Bundle().apply {
+                putString("package", controller.packageName)
+            })
             try {
                 this@MusicService.player
-                emit(MusicEvents.PLAYBACK_RESUME, Bundle().apply {
-                    putString("package", controller.packageName)
-                })
+                emit(MusicEvents.PLAYBACK_RESUME, request)
             } catch (e: Exception) {
                 // player has not been initialized; forcefully trigger onStartCommand
-                // TODO: emit event after the player is initialized?
                 this@MusicService.onStartCommand(null, 0, 0)
             }
             return super.onPlaybackResumption(mediaSession, controller)
