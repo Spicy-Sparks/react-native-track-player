@@ -398,22 +398,14 @@ class MusicService : HeadlessJsMediaService() {
 
     fun getTrailingSilenceMs(): Long = player.getTrailingSilenceMs()
 
-    // The heart a staged track brings with it, applied when it is promoted (a load
-    // sets it from the track, see MusicModule.load).
-    private var stagedHeartState: Pair<Int, Boolean>? = null
-
     /** Prepares [track] on the inactive player for the skip that loads it; 0 if not staged. */
     @MainThread
-    fun prepareUpcomingTrack(track: Track, expectedOutgoingMediaId: String, expectedOutgoingUrl: String, heart: Boolean): Int {
-        val id = player.prepareUpcomingTrack(track.toAudioItem(), expectedOutgoingMediaId, expectedOutgoingUrl)
-        stagedHeartState = if (id > 0) id to heart else stagedHeartState
-        return id
-    }
+    fun prepareUpcomingTrack(track: Track, expectedOutgoingMediaId: String, expectedOutgoingUrl: String): Int =
+        player.prepareUpcomingTrack(track.toAudioItem(), expectedOutgoingMediaId, expectedOutgoingUrl)
 
     @MainThread
     fun cancelUpcomingTrack(id: Int) {
         player.cancelUpcoming(id)
-        if (stagedHeartState?.first == id) stagedHeartState = null
     }
 
     /**
@@ -424,8 +416,9 @@ class MusicService : HeadlessJsMediaService() {
     fun promotePreparedTrack(id: Int, expectedIncomingMediaId: String, expectedIncomingUrl: String): Boolean {
         val lastPosition = player.position.toSeconds()
         if (!player.promoteUpcoming(id, expectedIncomingMediaId, expectedIncomingUrl)) return false
-        stagedHeartState?.let { (stagedId, heart) -> if (stagedId == id) setHeartState(heart) }
-        stagedHeartState = null
+        // The heart is left as it is: the app sets it for the track that is playing
+        // (updateOptions heartState) when the track changes, and the rating staged
+        // with the track may be older than that.
         emitPlaybackTrackChangedEvents(player.currentIndex, player.previousIndex, lastPosition)
         return true
     }

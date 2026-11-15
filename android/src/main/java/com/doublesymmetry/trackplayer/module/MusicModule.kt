@@ -1015,13 +1015,8 @@ class MusicModule(reactContext: ReactApplicationContext) : NativeTrackPlayerSpec
                 callback.resolve(0.0)
                 return@launchInScope
             }
-            val heart = when (val rating = bundle.get("rating")) {
-                is Number -> rating.toDouble() > 0
-                is Boolean -> rating
-                else -> false
-            }
             callback.resolve(musicService.prepareUpcomingTrack(
-                bundleToTrack(bundle), expectedOutgoingMediaId, expectedOutgoingUrl, heart).toDouble())
+                bundleToTrack(bundle), expectedOutgoingMediaId, expectedOutgoingUrl).toDouble())
         } catch (e: Exception) {
             Timber.tag("APMStage").w(e, "prepareUpcomingTrack failed")
             callback.resolve(0.0)
