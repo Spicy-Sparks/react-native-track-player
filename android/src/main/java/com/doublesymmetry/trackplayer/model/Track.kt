@@ -29,7 +29,15 @@ class Track
     var normalizationGain: Float = 1f
 
     override fun setMetadata(context: Context, bundle: Bundle?, ratingType: Int) {
+        val identity = mediaId
         super.setMetadata(context, bundle, ratingType)
+        // The mediaId is the track's identity, not something it shows. A metadata-only
+        // bundle (updateNowPlayingMetadata: title and artwork, which core writes over
+        // the current item on every skip) has none, and the base class read it as
+        // null: the item came out of audioItem2MediaItem with a random UUID, and the
+        // media session, Android Auto's queue and the native queue sync saw an unknown
+        // track until the next load.
+        if (bundle?.containsKey("mediaId") != true && identity != null) mediaId = identity
         if (originalItem != null && originalItem != bundle) originalItem!!.putAll(bundle)
         // Only when the caller actually said something about it: a metadata-only bundle
         // (title/artwork) must not silently mark an unresolved placeholder as playable.
