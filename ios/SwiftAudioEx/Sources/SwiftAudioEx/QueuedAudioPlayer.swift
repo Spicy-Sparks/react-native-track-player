@@ -7,6 +7,7 @@
 
 import Foundation
 import MediaPlayer
+import AVFoundation
 
 /**
  An audio player that can keep track of a queue of AudioItems.
@@ -15,6 +16,141 @@ public class QueuedAudioPlayer: AudioPlayer, QueueManagerDelegate {
     let queue: QueueManager = QueueManager<AudioItem>()
     fileprivate var lastIndex: Int = -1
     fileprivate var lastItem: AudioItem? = nil
+
+    private struct UpcomingTrack {
+        let id: Int
+        let item: AudioItem
+        let outgoingWrapper: AVPlayerWrapperProtocol
+        let outgoingItem: AVPlayerItem
+        let outgoingMediaId: String
+        let outgoingURL: URL
+        let incomingWrapper: AVPlayerWrapperProtocol
+    }
+    private var upcomingTrack: UpcomingTrack?
+    private var upcomingTrackSequence: Int = 0
+
+    private func sourceURL(_ value: String) -> URL? {
+        guard !value.isEmpty else { return nil }
+        if value.hasPrefix("/") { return URL(fileURLWithPath: value).standardizedFileURL }
+        guard let url = URL(string: value), url.scheme != nil else { return nil }
+        return url.isFileURL ? url.standardizedFileURL : url.absoluteURL
+    }
+
+    private func mediaId(_ item: AudioItem?) -> String? {
+        return (item as? Track)?.toObject()["mediaId"] as? String
+    }
+
+    /// One inactive, silent decoder. No queue insertion or Now Playing publication.
+    /// These APIs are invoked on the main queue, including all promotion guards.
+    public func prepareUpcomingTrack(item: AudioItem, expectedOutgoingMediaId: String, expectedOutgoingUrl: String) -> Int {
+        guard Thread.isMainThread, crossfade,
+              crossfadeFadingInWrapper == nil, crossfadeFadingOutWrapper == nil,
+              let outgoingItem = wrapper.currentItem,
+              let outgoingAsset = outgoingItem.asset as? AVURLAsset,
+              let outgoingURL = sourceURL(expectedOutgoingUrl),
+              sourceURL(outgoingAsset.url.absoluteString) == outgoingURL,
+              mediaId(currentItem) == expectedOutgoingMediaId,
+              sourceURL(currentItem?.getSourceUrl() ?? "") == outgoingURL,
+              let track = item as? Track, !track.notPlayable,
+              track.isLiveStream != true,
+              mediaId(item) != nil else { return 0 }
+        cancelUpcomingTrack()
+        // Invalidates fade Tasks queued before staging, even if they have not run.
+        finalizeCrossfade()
+        crossfadeItem = nil
+        let incoming = crossfadeWrapper
+        incoming.delegate = nil
+        incoming.pause()
+        incoming.volume = 0
+        incoming.rate = wrapper.rate
+        incoming.isMuted = wrapper.isMuted
+        incoming.normalizationGain = track.normalizationGain
+        incoming.automaticallyWaitsToMinimizeStalling = wrapper.automaticallyWaitsToMinimizeStalling
+        incoming.bufferDuration = wrapper.bufferDuration
+        incoming.timeEventFrequency = wrapper.timeEventFrequency
+        upcomingTrackSequence += 1
+        let id = upcomingTrackSequence
+        upcomingTrack = UpcomingTrack(id: id, item: item, outgoingWrapper: wrapper,
+            outgoingItem: outgoingItem, outgoingMediaId: expectedOutgoingMediaId,
+            outgoingURL: outgoingURL, incomingWrapper: incoming)
+        incoming.load(from: item.getSourceUrl(), type: item.getSourceType(), playWhenReady: false,
+            initialTime: 0, options: track.getAssetOptions())
+        return id
+    }
+
+    public func cancelUpcomingTrack(id: Int? = nil) {
+        guard let staged = upcomingTrack, id == nil || staged.id == id else { return }
+        upcomingTrack = nil
+        if staged.incomingWrapper !== wrapper {
+            staged.incomingWrapper.delegate = nil
+            staged.incomingWrapper.pause()
+            staged.incomingWrapper.unload()
+        }
+    }
+
+    /// A failed validation is side-effect free. Success adopts the actual buffered
+    /// AVPlayerItem and leaves it PAUSED; only the caller may subsequently play it.
+    public func promotePreparedTrack(id: Int, expectedIncomingMediaId: String, expectedIncomingUrl: String) -> Bool {
+        guard Thread.isMainThread, let staged = upcomingTrack, staged.id == id,
+              staged.outgoingWrapper === wrapper,
+              staged.outgoingItem === wrapper.currentItem,
+              mediaId(currentItem) == staged.outgoingMediaId,
+              sourceURL(currentItem?.getSourceUrl() ?? "") == staged.outgoingURL,
+              staged.incomingWrapper === crossfadeWrapper,
+              mediaId(staged.item) == expectedIncomingMediaId,
+              let incomingURL = sourceURL(expectedIncomingUrl),
+              sourceURL(staged.item.getSourceUrl()) == incomingURL,
+              let incomingItem = staged.incomingWrapper.currentItem,
+              let asset = incomingItem.asset as? AVURLAsset,
+              sourceURL(asset.url.absoluteString) == incomingURL,
+              incomingItem.status == .readyToPlay, !incomingItem.isPlaybackBufferEmpty,
+              !staged.incomingWrapper.playWhenReady else { return false }
+        let duration = CMTimeGetSeconds(incomingItem.duration)
+        let position = CMTimeGetSeconds(incomingItem.currentTime())
+        guard duration.isFinite, duration > 0, position.isFinite, abs(position) < 0.1 else { return false }
+        let buffered = incomingItem.loadedTimeRanges.contains { value in
+            let range = value.timeRangeValue
+            let start = CMTimeGetSeconds(range.start)
+            let end = CMTimeGetSeconds(CMTimeRangeGetEnd(range))
+            return start.isFinite && end.isFinite && start <= 0.05 && end >= min(duration, 2.0)
+        }
+        guard buffered else { return false }
+
+        let outgoing = wrapper
+        let incoming = staged.incomingWrapper
+        let logicalVolume = outgoing.volume
+        let playbackRate = outgoing.rate
+        let muted = outgoing.isMuted
+        let lastPosition = outgoing.currentTime
+        guard queue.replaceCurrentItemSilently(with: staged.item) else { return false }
+        upcomingTrack = nil
+        finalizeCrossfade()
+        outgoing.delegate = nil
+        outgoing.volume = 0
+        outgoing.pause()
+        incoming.delegate = nil
+        incoming.pause()
+        incoming.volume = logicalVolume
+        incoming.rate = playbackRate
+        incoming.isMuted = muted
+        wrapper = incoming
+        crossfadeWrapper = outgoing
+        currentAVPlayer = !currentAVPlayer
+        crossfadeItem = nil
+        setTimePitchingAlgorithmForCurrentItem()
+        enableRemoteCommands(forItem: staged.item)
+        incoming.delegate = self
+        if automaticallyUpdateNowPlayingInfo {
+            loadNowPlayingMetaValues()
+            updateNowPlayingPlaybackValues()
+        }
+        if let active = incoming as? AVPlayerWrapper {
+            RNTrackPlayer.sharedAVPlayer = active.player
+            NotificationCenter.default.post(name: .RNTPPlayerRecreated, object: nil)
+        }
+        emitCurrentItemEvent(lastPosition: lastPosition)
+        return true
+    }
 
     /**
      Stop at the end of an item instead of walking onto the next one by
@@ -79,6 +215,7 @@ public class QueuedAudioPlayer: AudioPlayer, QueueManagerDelegate {
     }
 
     public func crossfadePrepare(item: AudioItem) {
+        cancelUpcomingTrack()
         if (!self.crossfade) {
             return
         }
@@ -143,6 +280,9 @@ public class QueuedAudioPlayer: AudioPlayer, QueueManagerDelegate {
             NotificationCenter.default.post(name: .RNTPPlayerRecreated, object: nil)
         }
 
+        crossfadeTaskGeneration &+= 1
+        let fadeGeneration = crossfadeTaskGeneration
+
         // Capture the just-demoted and just-promoted wrappers. Without this
         // the fade Tasks read `self.crossfadeWrapper` / `self.wrapper`
         // dynamically each iteration — a subsequent switchExoPlayer would
@@ -156,7 +296,8 @@ public class QueuedAudioPlayer: AudioPlayer, QueueManagerDelegate {
         self.crossfadeTargetVolume = fadeToVolume
 
         // fade volume
-        self.crossfadeFadeOutTask = Task {
+        self.crossfadeFadeOutTask = Task { @MainActor in
+            guard !Task.isCancelled, fadeGeneration == self.crossfadeTaskGeneration else { return }
             var fadeOutDuration = fadeDuration
             let startFadeOutTime = DispatchTime.now()
             let fadeFromVolume = prevWrapper.volume
@@ -165,7 +306,7 @@ public class QueuedAudioPlayer: AudioPlayer, QueueManagerDelegate {
                 // Guard: if prevWrapper was re-promoted to active by a
                 // subsequent switchExoPlayer, stop touching its volume —
                 // the new fade-in Task owns it.
-                if prevWrapper === self.wrapper { break }
+                if Task.isCancelled || fadeGeneration != self.crossfadeTaskGeneration || prevWrapper === self.wrapper { return }
                 let timeDiff = DispatchTime.now().uptimeNanoseconds - startFadeOutTime.uptimeNanoseconds
                 let timeElapsed = Float(min(Int(timeDiff) / 1_000_000, fadeDuration))
                 prevWrapper.volume = fadeFromVolume * QueuedAudioPlayer.equalPowerOut(timeElapsed / Float(fadeDuration))
@@ -177,13 +318,14 @@ public class QueuedAudioPlayer: AudioPlayer, QueueManagerDelegate {
             // running to its own end / counts as a second active player). Only
             // do this if it's still the outgoing wrapper (a chained crossfade
             // may have re-promoted it).
-            if prevWrapper !== self.wrapper {
+            if !Task.isCancelled && fadeGeneration == self.crossfadeTaskGeneration && prevWrapper !== self.wrapper {
                 prevWrapper.volume = 0
                 prevWrapper.pause()
             }
         }
 
-        self.crossfadeFadeInTask = Task {
+        self.crossfadeFadeInTask = Task { @MainActor in
+            guard !Task.isCancelled, fadeGeneration == self.crossfadeTaskGeneration else { return }
             newWrapper.volume = 0
             if (fadeToVolume > 0) {
                 newWrapper.play()
@@ -199,7 +341,7 @@ public class QueuedAudioPlayer: AudioPlayer, QueueManagerDelegate {
                         fadeInDuration -= fadeInterval
                         // Guard: if newWrapper was demoted to inactive, stop —
                         // the new fade-out Task owns its volume.
-                        if newWrapper !== self.wrapper { break }
+                        if Task.isCancelled || fadeGeneration != self.crossfadeTaskGeneration || newWrapper !== self.wrapper { return }
                         let timeDiff = DispatchTime.now().uptimeNanoseconds - startTime.uptimeNanoseconds
                         let timeElapsed = Float(min(Int(timeDiff) / 1_000_000, fadeDuration))
                         newWrapper.volume = fadeToVolume * QueuedAudioPlayer.equalPowerIn(timeElapsed / Float(fadeDuration))
@@ -233,7 +375,13 @@ public class QueuedAudioPlayer: AudioPlayer, QueueManagerDelegate {
         queue.currentIndex
     }
 
+    override public func stop() {
+        cancelUpcomingTrack()
+        super.stop()
+    }
+
     override public func clear() {
+        cancelUpcomingTrack()
         queue.clearQueue()
         super.clear()
     }
@@ -266,6 +414,7 @@ public class QueuedAudioPlayer: AudioPlayer, QueueManagerDelegate {
      - parameter playWhenReady: Optional, whether to start playback when the item is ready.
      */
     public override func load(item: AudioItem, playWhenReady: Bool? = nil) {
+        cancelUpcomingTrack()
         handlePlayWhenReady(playWhenReady) {
             queue.replaceCurrentItem(with: item)
         }
@@ -431,6 +580,7 @@ public class QueuedAudioPlayer: AudioPlayer, QueueManagerDelegate {
      one this event is asking for.
      */
     func onCurrentItemChanged() {
+        cancelUpcomingTrack()
         let lastPosition = currentTime;
         if let currentItem = currentItem {
             if isTrackNotPlayable(currentItem) {
@@ -472,6 +622,7 @@ public class QueuedAudioPlayer: AudioPlayer, QueueManagerDelegate {
     }
 
     func onSkippedToSameCurrentItem() {
+        cancelUpcomingTrack()
         if (wrapper.playbackActive) {
             replay()
         }

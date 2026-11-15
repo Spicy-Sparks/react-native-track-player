@@ -293,6 +293,16 @@ class QueueManager<Element> {
 
      - parameter item: The item to set as the new current item.
      */
+    /// Adopt an already loaded decoder without triggering onCurrentItemChanged/load.
+    /// A missing current slot is a failed promotion, never an implicit add/jump.
+    func replaceCurrentItemSilently(with item: Element) -> Bool {
+        return synchronize {
+            guard currentIndex >= 0 && currentIndex < items.count else { return false }
+            items[currentIndex] = item
+            return true
+        }
+    }
+
     public func replaceCurrentItem(with item: Element) {
         var currentItemChanged = false
         synchronize {

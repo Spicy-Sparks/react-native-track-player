@@ -761,6 +761,35 @@ export async function abandonWakeLock() {
  * will be prepared. its advised to call this well before actually performing
  * crossfade so the resource can be prepared.
  */
+/** Stage one exact source silently, without adding it to the native queue. */
+export async function prepareUpcomingTrack(
+  track: Track,
+  expectedOutgoingMediaId: string,
+  expectedOutgoingUrl: string,
+): Promise<number> {
+  if ((Platform.OS !== 'ios' && Platform.OS !== 'android') || typeof TrackPlayer.prepareUpcomingTrack !== 'function') return 0;
+  return TrackPlayer.prepareUpcomingTrack(
+    { ...track, url: resolveImportedAssetOrPath(track.url), artwork: resolveImportedAssetOrPath(track.artwork) },
+    expectedOutgoingMediaId,
+    expectedOutgoingUrl,
+  );
+}
+
+export async function cancelUpcomingTrack(id: number): Promise<void> {
+  if ((Platform.OS !== 'ios' && Platform.OS !== 'android') || typeof TrackPlayer.cancelUpcomingTrack !== 'function') return;
+  return TrackPlayer.cancelUpcomingTrack(id);
+}
+
+/** Adopt only a ready, buffered exact source. Success remains paused. */
+export async function promotePreparedTrack(
+  id: number,
+  expectedIncomingMediaId: string,
+  expectedIncomingUrl: string,
+): Promise<boolean> {
+  if ((Platform.OS !== 'ios' && Platform.OS !== 'android') || typeof TrackPlayer.promotePreparedTrack !== 'function') return false;
+  return TrackPlayer.promotePreparedTrack(id, expectedIncomingMediaId, expectedIncomingUrl);
+}
+
 export async function crossFadePrepare(previous = false, seekTo = 0) {
   TrackPlayer.crossFadePrepare(previous, seekTo);
 }

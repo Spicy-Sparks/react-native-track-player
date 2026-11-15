@@ -689,6 +689,46 @@ public class RNTrackPlayer: NSObject, AudioSessionControllerDelegate {
         }
     }
 
+    // Optional exact-source preparation. All validation and the held promotion
+    // run on the main queue so a decoder cannot change halfway through a swap.
+    @objc(prepareUpcomingTrack:expectedOutgoingMediaId:expectedOutgoingUrl:resolver:rejecter:)
+    public func prepareUpcomingTrack(trackDict: [String: Any], expectedOutgoingMediaId: String,
+        expectedOutgoingUrl: String, resolve: @escaping RCTPromiseResolveBlock,
+        reject: @escaping RCTPromiseRejectBlock) {
+        DispatchQueue.main.async {
+            if self.rejectWhenNotInitialized(reject: reject) { return }
+            guard let track = Track(dictionary: trackDict) else {
+                reject("invalid_track_object", "Track is missing a required key", nil)
+                return
+            }
+            resolve(self.player.prepareUpcomingTrack(item: track,
+                expectedOutgoingMediaId: expectedOutgoingMediaId,
+                expectedOutgoingUrl: expectedOutgoingUrl))
+        }
+    }
+
+    @objc(cancelUpcomingTrack:resolver:rejecter:)
+    public func cancelUpcomingTrack(id: Double, resolve: @escaping RCTPromiseResolveBlock,
+        reject: @escaping RCTPromiseRejectBlock) {
+        DispatchQueue.main.async {
+            if self.rejectWhenNotInitialized(reject: reject) { return }
+            self.player.cancelUpcomingTrack(id: Int(id))
+            resolve(NSNull())
+        }
+    }
+
+    @objc(promotePreparedTrack:expectedIncomingMediaId:expectedIncomingUrl:resolver:rejecter:)
+    public func promotePreparedTrack(id: Double, expectedIncomingMediaId: String,
+        expectedIncomingUrl: String, resolve: @escaping RCTPromiseResolveBlock,
+        reject: @escaping RCTPromiseRejectBlock) {
+        DispatchQueue.main.async {
+            if self.rejectWhenNotInitialized(reject: reject) { return }
+            resolve(self.player.promotePreparedTrack(id: Int(id),
+                expectedIncomingMediaId: expectedIncomingMediaId,
+                expectedIncomingUrl: expectedIncomingUrl))
+        }
+    }
+
     @objc(crossfadePrepare:seekTo:resolver:rejecter:)
     public func crossfadePrepare(previous: Bool, seekTo: NSNumber, resolve: RCTPromiseResolveBlock, reject: RCTPromiseRejectBlock) {
         if (rejectWhenNotInitialized(reject: reject)) { return }

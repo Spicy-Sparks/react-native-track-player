@@ -75,6 +75,7 @@ class AVPlayerWrapper: AVPlayerWrapperProtocol {
             return state
         }
         set {
+            let notificationGeneration = currentDelegateGeneration()
             stateQueue.async(flags: .barrier) { [weak self] in
                 guard let self = self else { return }
                 let currentState = self._state
@@ -85,7 +86,11 @@ class AVPlayerWrapper: AVPlayerWrapperProtocol {
                     // lock deadlocks against it. Serial, so changes still
                     // arrive in the order they happened.
                     self.stateNotificationQueue.async { [weak self] in
-                        self?.delegate?.AVWrapper(didChangeState: newValue)
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self = self,
+                                  self.currentDelegateGeneration() == notificationGeneration else { return }
+                            self.delegate?.AVWrapper(didChangeState: newValue)
+                        }
                     }
                 }
             }
@@ -150,7 +155,20 @@ class AVPlayerWrapper: AVPlayerWrapperProtocol {
         }
     }
 
-    weak var delegate: AVPlayerWrapperDelegate? = nil
+    private let delegateGenerationLock = NSLock()
+    private var delegateGeneration: UInt64 = 0
+    private func currentDelegateGeneration() -> UInt64 {
+        delegateGenerationLock.lock()
+        defer { delegateGenerationLock.unlock() }
+        return delegateGeneration
+    }
+    weak var delegate: AVPlayerWrapperDelegate? = nil {
+        didSet {
+            delegateGenerationLock.lock()
+            delegateGeneration &+= 1
+            delegateGenerationLock.unlock()
+        }
+    }
     
     var bufferDuration: TimeInterval = 0
 
@@ -561,7 +579,19 @@ extension AVPlayerWrapper: AVPlayerItemNotificationObserverDelegate {
     }
     
     func itemDidPlayToEndTime() {
-        delegate?.AVWrapperItemDidPlayToEndTime()
+        let generation = currentDelegateGeneration()
+        let endedItem = currentItem
+        let notify = { [weak self] in
+            guard let self = self,
+                  self.currentDelegateGeneration() == generation,
+                  self.currentItem === endedItem else { return }
+            self.delegate?.AVWrapperItemDidPlayToEndTime()
+        }
+        // QueuedAudioPlayer's end handler may advance/pause the active wrapper.
+        // Serialize it with promotion and reject an outgoing event queued before
+        // its delegate ownership changed.
+        if Thread.isMainThread { notify() }
+        else { DispatchQueue.main.async(execute: notify) }
     }
     
 }

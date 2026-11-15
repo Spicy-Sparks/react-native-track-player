@@ -1002,6 +1002,44 @@ class MusicModule(reactContext: ReactApplicationContext) : NativeTrackPlayerSpec
         callback.resolve(null)
     }
 
+    // Optional exact-source staging: the next track prepared silently on the inactive
+    // player, and adopted by the skip that loads it (AudioPlayer.stageUpcoming).
+    // Everything that fails answers "not staged" / "not promoted": the skip then
+    // loads the track as before.
+    override fun prepareUpcomingTrack(track: ReadableMap, expectedOutgoingMediaId: String,
+        expectedOutgoingUrl: String, callback: Promise) = launchInScope {
+        if (verifyServiceBoundOrReject(callback)) return@launchInScope
+        try {
+            val bundle = Arguments.toBundle(track)
+            if (bundle !is Bundle) {
+                callback.resolve(0.0)
+                return@launchInScope
+            }
+            val heart = when (val rating = bundle.get("rating")) {
+                is Number -> rating.toDouble() > 0
+                is Boolean -> rating
+                else -> false
+            }
+            callback.resolve(musicService.prepareUpcomingTrack(
+                bundleToTrack(bundle), expectedOutgoingMediaId, expectedOutgoingUrl, heart).toDouble())
+        } catch (e: Exception) {
+            Timber.tag("APMStage").w(e, "prepareUpcomingTrack failed")
+            callback.resolve(0.0)
+        }
+    }
+
+    override fun cancelUpcomingTrack(id: Double, callback: Promise) = launchInScope {
+        if (verifyServiceBoundOrReject(callback)) return@launchInScope
+        musicService.cancelUpcomingTrack(id.toInt())
+        callback.resolve(null)
+    }
+
+    override fun promotePreparedTrack(id: Double, expectedIncomingMediaId: String,
+        expectedIncomingUrl: String, callback: Promise) = launchInScope {
+        if (verifyServiceBoundOrReject(callback)) return@launchInScope
+        callback.resolve(musicService.promotePreparedTrack(id.toInt(), expectedIncomingMediaId, expectedIncomingUrl))
+    }
+
     override fun crossFadePrepare(previous: Boolean, seektoDouble: Double?, callback: Promise) = launchInScope {
         if (verifyServiceBoundOrReject(callback)) return@launchInScope
         musicService.crossFadePrepare(previous, seektoDouble ?: 0.0)
