@@ -1,6 +1,7 @@
 @file: OptIn(UnstableApi::class) package com.lovegaoshi.kotlinaudio.player
 
 import android.content.Context
+import android.net.Uri
 import android.media.AudioManager
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
@@ -402,6 +403,7 @@ abstract class AudioPlayer internal constructor(
      * @param item The [AudioItem] to replace the current one.
      */
     open fun load(item: AudioItem) {
+        cancelUpcoming()
         setNormalizationGain(item.options?.normalizationGain ?: 1f)
         players().forEach { p -> p.addMediaItem(audioItem2MediaItem(item)) }
         exoPlayer.prepare()
@@ -520,7 +522,9 @@ abstract class AudioPlayer internal constructor(
         if (options.crossfade) gainProcessor2.setGain(gain)
     }
 
-    fun getNormalizationGain(): Float = gainProcessor.getGain()
+    // The active player's: a track staged on the other one already carries its own.
+    fun getNormalizationGain(): Float =
+        (if (exoPlayer === exoPlayer1) gainProcessor else gainProcessor2).getGain()
 
     /**
      * Get preset names for iOS compatibility (custom presets mapped to Android system presets)
@@ -616,6 +620,7 @@ abstract class AudioPlayer internal constructor(
      */
     @CallSuper
     open fun stop() {
+        cancelUpcoming()
         playerState = AudioPlayerState.STOPPED
         if (options.crossfade) {
             crossfadeFadeOutJob?.cancel()
@@ -636,6 +641,7 @@ abstract class AudioPlayer internal constructor(
 
     @CallSuper
     open fun clear() {
+        cancelUpcoming()
         players().forEach { p -> p.clearMediaItems() }
     }
 
@@ -699,6 +705,8 @@ abstract class AudioPlayer internal constructor(
 
     fun crossFadePrepare(previous: Boolean = false, seekTo: Double = 0.0) {
         if (!options.crossfade) { return }
+        // The crossfade takes the inactive player for itself.
+        cancelUpcoming()
         val mPlayer = if (currentExoPlayer) exoPlayer2!! else exoPlayer1
         val activeIndex = exoPlayer.currentMediaItemIndex
         // align playing index
@@ -728,6 +736,10 @@ abstract class AudioPlayer internal constructor(
             playerOperation()
             return
         }
+        // A track staged for a skip is not what a crossfade swaps to: the stage
+        // holds the slot of the ACTIVE item, the crossfade expects the next one.
+        // Dropped, the player is idle and the check below refuses the swap.
+        cancelUpcoming()
         // Reject the swap if the wrapper about to be promoted isn't in a state
         // where playback can start. A stale JS prebuffer flag can otherwise
         // crossFade to an IDLE/ENDED wrapper and leave audio stuck at 00:00.
@@ -740,11 +752,16 @@ abstract class AudioPlayer internal constructor(
                 "crossFade: inactive wrapper not ready (state=${targetPlayer.playbackState}, mediaItem=${targetPlayer.currentMediaItem?.mediaId})"
             )
         }
+        crossfadeSwitchesPending += 1
         scope.launch {
             val delayAmount = if (waitUntil == 0L) 0 else {
                 0L.coerceAtLeast(waitUntil - player.currentPosition)
             }
-            delay(delayAmount)
+            try {
+                delay(delayAmount)
+            } finally {
+                crossfadeSwitchesPending -= 1
+            }
 
             val prevPlayer: Player
             if (currentExoPlayer) {
@@ -822,6 +839,211 @@ abstract class AudioPlayer internal constructor(
                 }
             }
         }
+    }
+
+    // ---- The next track, prepared ahead on the inactive player ------------------
+    //
+    // A skip cold-loaded the next track into the active player: 0.5-1.5 s of
+    // buffering after its source was already known (measured in Android Auto on a
+    // Pixel 6a, 14-nov-2026). iOS prepares the next track in its idle crossfade
+    // wrapper and swaps to it on the skip; this does the same with the two players.
+    //
+    // While a track is staged, the inactive player's playlist differs from the queue
+    // at exactly one slot: the one of the active item, which holds the staged track.
+    // Every queue operation stays mirrored on both players, so that slot moves with
+    // the active item. Promotion makes the queue agree with it; cancelling puts the
+    // queue's item back and releases the player. Nothing the JS side or the media
+    // session reads comes from the inactive player: they read the queue and the
+    // forwarding player, which only listens to the active one.
+    private class UpcomingStage(
+        val id: Int,
+        val mediaItem: MediaItem,
+        val sourceUri: String,
+        val gain: Float,
+        val outgoing: ExoPlayer,
+        val outgoingMediaId: String,
+        val outgoingUri: String,
+        val incoming: ExoPlayer,
+    )
+    private var upcomingStage: UpcomingStage? = null
+    private var upcomingStageSequence = 0
+    // Swaps switchExoPlayer has scheduled and not made yet (a crossfade waiting
+    // for its start position).
+    private var crossfadeSwitchesPending = 0
+
+    private fun inactivePlayer(): ExoPlayer? =
+        if (!options.crossfade) null else if (currentExoPlayer) exoPlayer2 else exoPlayer1
+
+    private fun crossfadeBusy(): Boolean = crossfadeSwitchesPending > 0 ||
+        crossfadeFadeOutJob?.isActive == true || crossfadeFadeInJob?.isActive == true
+
+    private fun gainProcessorOf(p: ExoPlayer): GainAudioProcessor =
+        if (p === exoPlayer1) gainProcessor else gainProcessor2
+
+    private fun sourceUriOf(item: MediaItem?): String? = item?.localConfiguration?.uri?.toString()
+
+    // Strings from JS go through Uri.parse on their way into a MediaItem (Track.kt),
+    // so they are compared the same way.
+    private fun normalizedUri(value: String): String? =
+        value.takeIf { it.isNotBlank() }?.let { Uri.parse(it).toString() }
+
+    /** Whether [p] is the inactive player holding a staged track in the active item's slot. */
+    protected fun holdsStagedSlot(p: ExoPlayer): Boolean = upcomingStage?.incoming === p
+
+    /** The queue's item at [index]. Overridden by the subclass that owns the queue. */
+    protected open fun queueMediaItemAt(index: Int): MediaItem? = null
+
+    /** Makes the queue hold [mediaItem] at [index], without touching any player. */
+    protected open fun replaceQueueItemSilently(index: Int, mediaItem: MediaItem): Boolean = false
+
+    /**
+     * Prepares [mediaItem] silently and paused on the inactive player, in the slot of
+     * the active item, if the active item is still [expectedOutgoingMediaId] at
+     * [expectedOutgoingUrl]. Returns the stage id, or 0 when nothing was staged:
+     * staging is optional and the skip then cold-loads as before.
+     */
+    protected fun stageUpcoming(
+        mediaItem: MediaItem,
+        gain: Float,
+        expectedOutgoingMediaId: String,
+        expectedOutgoingUrl: String,
+    ): Int {
+        val incoming = inactivePlayer() ?: return 0
+        if (crossfadeBusy()) return 0
+        val outgoing = exoPlayer
+        val outgoingUri = normalizedUri(expectedOutgoingUrl) ?: return 0
+        val sourceUri = sourceUriOf(mediaItem)?.takeIf { it.isNotBlank() } ?: return 0
+        val index = outgoing.currentMediaItemIndex
+        val current = outgoing.currentMediaItem ?: return 0
+        // The outgoing item is known by its source, not its mediaId: a metadata
+        // repaint of the current item (updateNowPlayingMetadata, which core does on
+        // every skip) rebuilds it from a bundle without a mediaId, and it comes out
+        // with a random one. JS read the real one through getActiveTrack just before.
+        if (expectedOutgoingMediaId.isEmpty() ||
+            sourceUriOf(current) != outgoingUri ||
+            sourceUriOf(queueMediaItemAt(index)) != outgoingUri ||
+            mediaItem.mediaId.isEmpty() ||
+            mediaItem.mediaId == expectedOutgoingMediaId ||
+            incoming.mediaItemCount != outgoing.mediaItemCount ||
+            index !in 0 until incoming.mediaItemCount) return 0
+        cancelUpcoming()
+        incoming.playWhenReady = false
+        incoming.volume = 0f
+        // It must not take the audio focus, or give it up, while it waits.
+        incoming.setAudioAttributes(incoming.audioAttributes, false)
+        incoming.playbackParameters = outgoing.playbackParameters
+        gainProcessorOf(incoming).setGain(gain)
+        incoming.replaceMediaItem(index, mediaItem)
+        incoming.seekTo(index, 0)
+        incoming.prepare()
+        upcomingStageSequence += 1
+        upcomingStage = UpcomingStage(
+            id = upcomingStageSequence,
+            mediaItem = mediaItem,
+            sourceUri = sourceUri,
+            gain = gain,
+            outgoing = outgoing,
+            outgoingMediaId = expectedOutgoingMediaId,
+            outgoingUri = outgoingUri,
+            incoming = incoming,
+        )
+        Timber.tag("APMStage").d("staged id=%d index=%d", upcomingStageSequence, index)
+        return upcomingStageSequence
+    }
+
+    /**
+     * Drops the staged track ([id], or whichever is staged when null): the queue's
+     * item goes back into its slot and the inactive player lets go of the media.
+     */
+    fun cancelUpcoming(id: Int? = null) {
+        val stage = upcomingStage ?: return
+        if (id != null && stage.id != id) return
+        upcomingStage = null
+        val incoming = stage.incoming
+        if (incoming === exoPlayer) return
+        incoming.playWhenReady = false
+        incoming.stop()
+        // Wherever the queue operations since moved it, the slot is the one the
+        // inactive player still has as current.
+        val at = incoming.currentMediaItemIndex
+        val held = incoming.currentMediaItem
+        if (held != null && held.mediaId == stage.mediaItem.mediaId && sourceUriOf(held) == stage.sourceUri) {
+            queueMediaItemAt(at)?.let { if (at < incoming.mediaItemCount) incoming.replaceMediaItem(at, it) }
+        }
+        Timber.tag("APMStage").d("canceled id=%d", stage.id)
+    }
+
+    /**
+     * Makes the staged track the active one if everything it was staged against still
+     * holds and it is the track asked for. Playback stays paused: the caller starts it,
+     * and the player's own READY/PLAYING events report it. A false answer changed
+     * nothing, and the caller loads the track as before.
+     */
+    fun promoteUpcoming(id: Int, expectedIncomingMediaId: String, expectedIncomingUrl: String): Boolean {
+        val stage = upcomingStage ?: return false
+        if (stage.id != id) return false
+        val incoming = stage.incoming
+        val outgoing = exoPlayer
+        val index = outgoing.currentMediaItemIndex
+        val held = incoming.currentMediaItem
+        val state = incoming.playbackState
+        val declined = when {
+            crossfadeBusy() -> "crossfade"
+            stage.outgoing !== outgoing || incoming !== inactivePlayer() -> "players"
+            // By source, as when staged (see stageUpcoming).
+            sourceUriOf(outgoing.currentMediaItem) != stage.outgoingUri -> "outgoing url"
+            sourceUriOf(queueMediaItemAt(index)) != stage.outgoingUri -> "queue"
+            stage.mediaItem.mediaId != expectedIncomingMediaId -> "incoming id"
+            stage.sourceUri != normalizedUri(expectedIncomingUrl) -> "incoming url"
+            incoming.mediaItemCount != outgoing.mediaItemCount -> "count ${incoming.mediaItemCount}/${outgoing.mediaItemCount}"
+            incoming.currentMediaItemIndex != index -> "index ${incoming.currentMediaItemIndex}/$index"
+            held?.mediaId != stage.mediaItem.mediaId || sourceUriOf(held) != stage.sourceUri -> "slot"
+            incoming.playerError != null -> "error"
+            // Still buffering is taken too: what it has loaded is that much less to
+            // wait for than a load from scratch.
+            state != Player.STATE_READY && state != Player.STATE_BUFFERING -> "state $state"
+            incoming.playWhenReady -> "playWhenReady"
+            incoming.currentPosition >= 250 -> "position ${incoming.currentPosition}"
+            else -> null
+        }
+        if (declined != null) {
+            Timber.tag("APMStage").d("promote declined id=%d: %s", id, declined)
+            return false
+        }
+        if (!replaceQueueItemSilently(index, stage.mediaItem)) return false
+        upcomingStage = null
+        finalizeCrossfade()
+
+        // The moves of switchExoPlayer, with no fade and playback held.
+        outgoing.setAudioAttributes(outgoing.audioAttributes, false)
+        videoTextureView?.let { surface ->
+            outgoing.clearVideoTextureView(surface)
+            incoming.setVideoTextureView(surface)
+        }
+        currentExoPlayer = !currentExoPlayer
+        exoPlayer = incoming
+        // Moves every listener (ours, the media session's) to the incoming player
+        // before the outgoing one is stopped, so its stop reaches nobody.
+        player.switchCrossFadePlayer()
+        outgoing.playWhenReady = false
+        outgoing.volume = 0f
+        outgoing.stop()
+        // Mirror again, while it is stopped so it does not load the track a second time.
+        if (index < outgoing.mediaItemCount) outgoing.replaceMediaItem(index, stage.mediaItem)
+        incoming.volume = logicalVolume * volumeMultiplier
+        // Speed and pitch are set on the active player only, and may have changed.
+        incoming.playbackParameters = outgoing.playbackParameters
+        incoming.setAudioAttributes(incoming.audioAttributes, options.handleAudioFocus)
+        setNormalizationGain(stage.gain)
+
+        // What a load reports, so the play() that follows reaches JS as `playing`:
+        // the state still read PLAYING from the outgoing player, and an equal state
+        // is not reported again.
+        playbackError = null
+        playerState = AudioPlayerState.LOADING
+        playerState = if (state == Player.STATE_READY) AudioPlayerState.READY else AudioPlayerState.BUFFERING
+        Timber.tag("APMStage").d("promoted id=%d index=%d ready=%b", id, index, state == Player.STATE_READY)
+        return true
     }
 
     inner class AudioFxInitListener: AnalyticsListener {

@@ -28,6 +28,12 @@ RCT_EXPORT_MODULE()
     return NO;
 }
 
+// RCTTurboModuleManager honors methodQueue for every async/Promise method.
+// Keep legacy load/reset/queue mutations on the same executor as held promotion.
+- (dispatch_queue_t)methodQueue {
+    return dispatch_get_main_queue();
+}
+
 - (void)sendEvent:(NSString *)name body:(id)body {
   [super sendEventWithName:name body:body];
 }
@@ -91,6 +97,18 @@ RCT_EXPORT_MODULE()
 
 - (void)getVolume:(nonnull RCTPromiseResolveBlock)resolve reject:(nonnull RCTPromiseRejectBlock)reject { 
     [trackPlayer getVolume:resolve rejecter:reject];
+}
+
+- (void)prepareUpcomingTrack:(nonnull NSDictionary *)track expectedOutgoingMediaId:(nonnull NSString *)mediaId expectedOutgoingUrl:(nonnull NSString *)url resolve:(nonnull RCTPromiseResolveBlock)resolve reject:(nonnull RCTPromiseRejectBlock)reject {
+    [trackPlayer prepareUpcomingTrack:track expectedOutgoingMediaId:mediaId expectedOutgoingUrl:url resolver:resolve rejecter:reject];
+}
+
+- (void)cancelUpcomingTrack:(double)stageId resolve:(nonnull RCTPromiseResolveBlock)resolve reject:(nonnull RCTPromiseRejectBlock)reject {
+    [trackPlayer cancelUpcomingTrack:stageId resolver:resolve rejecter:reject];
+}
+
+- (void)promotePreparedTrack:(double)stageId expectedIncomingMediaId:(nonnull NSString *)mediaId expectedIncomingUrl:(nonnull NSString *)url resolve:(nonnull RCTPromiseResolveBlock)resolve reject:(nonnull RCTPromiseRejectBlock)reject {
+    [trackPlayer promotePreparedTrack:stageId expectedIncomingMediaId:mediaId expectedIncomingUrl:url resolver:resolve rejecter:reject];
 }
 
 - (void)load:(nonnull NSDictionary *)track resolve:(nonnull RCTPromiseResolveBlock)resolve reject:(nonnull RCTPromiseRejectBlock)reject {

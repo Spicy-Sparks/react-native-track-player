@@ -149,6 +149,8 @@ class QueuedAudioPlayer(
     }
 
     override fun load(item: AudioItem) {
+        // A load replaces the slot a staged track holds on the inactive player.
+        cancelUpcoming()
         // Check if item is notPlayable
         if (item is TrackAudioItem && item.notPlayable) {
             onNotPlayableTrackActive?.invoke(currentIndex, item)
@@ -260,6 +262,7 @@ class QueuedAudioPlayer(
      * @param index The index of the item to remove.
      */
     fun remove(index: Int) {
+        if (index == currentIndex) cancelUpcoming()
         queue.removeAt(index)
         players().forEach { p -> p.removeMediaItem(index) }
     }
@@ -283,6 +286,7 @@ class QueuedAudioPlayer(
      * Does nothing if there is no next item to skip to.
      */
     fun next() {
+        cancelUpcoming()
         exoPlayer.seekToNextMediaItem()
         exoPlayer.prepare()
     }
@@ -292,6 +296,7 @@ class QueuedAudioPlayer(
      * Does nothing if there is no previous item to skip to.
      */
     fun previous() {
+        cancelUpcoming()
         exoPlayer.seekToPreviousMediaItem()
         exoPlayer.prepare()
     }
@@ -323,6 +328,7 @@ class QueuedAudioPlayer(
      * @param index the index to jump to
      */
     fun jumpToItem(index: Int) {
+        cancelUpcoming()
         try {
             // Check if the target item is notPlayable
             val item = items.getOrNull(index)
@@ -344,7 +350,14 @@ class QueuedAudioPlayer(
     fun replaceItem(index: Int, item: AudioItem) {
         val mediaSource = parseAudioItem(item)
         queue[index] = mediaSource
-        players().forEach { p -> p.replaceMediaItem(index, mediaSource) }
+        players().forEach { p ->
+            // The active item's slot on the inactive player holds a staged track:
+            // a new look for the active item (core repaints the incoming track's
+            // title and artwork there during every skip) is not for it. The queue
+            // has the new item, and a cancel puts that back in the slot.
+            if (index == currentIndex && holdsStagedSlot(p)) return@forEach
+            p.replaceMediaItem(index, mediaSource)
+        }
     }
 
     /**
@@ -365,6 +378,29 @@ class QueuedAudioPlayer(
     fun removePreviousItems() {
         players().forEach { p -> p.removeMediaItems(0, currentIndex) }
         queue.subList(0, currentIndex).clear()
+    }
+
+    /**
+     * Prepares [item] silently on the inactive player, to be promoted by the skip
+     * that loads it (see AudioPlayer.stageUpcoming). 0 when nothing was staged.
+     */
+    fun prepareUpcomingTrack(item: AudioItem, expectedOutgoingMediaId: String, expectedOutgoingUrl: String): Int {
+        if (item is TrackAudioItem && item.notPlayable) return 0
+        if (item.audioUrl.isBlank()) return 0
+        return stageUpcoming(
+            parseAudioItem(item),
+            item.options?.normalizationGain ?: 1f,
+            expectedOutgoingMediaId,
+            expectedOutgoingUrl,
+        )
+    }
+
+    override fun queueMediaItemAt(index: Int): MediaItem? = queue.getOrNull(index)
+
+    override fun replaceQueueItemSilently(index: Int, mediaItem: MediaItem): Boolean {
+        if (index !in queue.indices) return false
+        queue[index] = mediaItem
+        return true
     }
 
     override fun destroy() {

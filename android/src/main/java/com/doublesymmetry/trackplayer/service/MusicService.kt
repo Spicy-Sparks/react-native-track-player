@@ -398,6 +398,31 @@ class MusicService : HeadlessJsMediaService() {
 
     fun getTrailingSilenceMs(): Long = player.getTrailingSilenceMs()
 
+    /** Prepares [track] on the inactive player for the skip that loads it; 0 if not staged. */
+    @MainThread
+    fun prepareUpcomingTrack(track: Track, expectedOutgoingMediaId: String, expectedOutgoingUrl: String): Int =
+        player.prepareUpcomingTrack(track.toAudioItem(), expectedOutgoingMediaId, expectedOutgoingUrl)
+
+    @MainThread
+    fun cancelUpcomingTrack(id: Int) {
+        player.cancelUpcoming(id)
+    }
+
+    /**
+     * Makes the staged track the current one, paused, and tells JS the track changed
+     * as a load would. False when it no longer matches: nothing changed then.
+     */
+    @MainThread
+    fun promotePreparedTrack(id: Int, expectedIncomingMediaId: String, expectedIncomingUrl: String): Boolean {
+        val lastPosition = player.position.toSeconds()
+        if (!player.promoteUpcoming(id, expectedIncomingMediaId, expectedIncomingUrl)) return false
+        // The heart is left as it is: the app sets it for the track that is playing
+        // (updateOptions heartState) when the track changes, and the rating staged
+        // with the track may be older than that.
+        emitPlaybackTrackChangedEvents(player.currentIndex, player.previousIndex, lastPosition)
+        return true
+    }
+
     fun switchExoPlayer(
         fadeDuration: Long = 2500,
         fadeInterval: Long = 20,

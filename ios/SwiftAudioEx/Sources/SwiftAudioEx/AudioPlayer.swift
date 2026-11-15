@@ -54,11 +54,13 @@ public class AudioPlayer: AVPlayerWrapperDelegate {
     var crossfadeFadingOutWrapper: AVPlayerWrapperProtocol? = nil
     var crossfadeFadingInWrapper: AVPlayerWrapperProtocol? = nil
     var crossfadeTargetVolume: Float = 1
+    var crossfadeTaskGeneration: UInt64 = 0
 
     // Snap an in-flight crossfade to its completed state. No-op when no
     // crossfade is active. After this the active wrapper holds the new track at
     // full volume; the outgoing wrapper is silenced and paused.
     func finalizeCrossfade() {
+        crossfadeTaskGeneration &+= 1
         if (!self.crossfade) { return }
         crossfadeFadeOutTask?.cancel()
         crossfadeFadeOutTask = nil
@@ -465,7 +467,17 @@ public class AudioPlayer: AVPlayerWrapperDelegate {
      - Album title
      - Album artwork
      */
+    private var artworkGeneration: UInt64 = 0
+    private let artworkGenerationLock = NSRecursiveLock()
+
+    private func invalidateArtwork() {
+        artworkGenerationLock.lock()
+        artworkGeneration &+= 1
+        artworkGenerationLock.unlock()
+    }
+
     public func loadNowPlayingMetaValues() {
+        invalidateArtwork()
         guard let item = currentItem else { return }
 
         nowPlayingInfoController.set(keyValues: [
@@ -497,6 +509,7 @@ public class AudioPlayer: AVPlayerWrapperDelegate {
     }
 
     public func clear() {
+        invalidateArtwork()
         let playbackWasActive = wrapper.playbackActive
         currentItem = nil
         wrapper.unload()
@@ -525,17 +538,28 @@ public class AudioPlayer: AVPlayerWrapperDelegate {
     }
 
     private func loadArtwork(forItem item: AudioItem) {
+        artworkGenerationLock.lock()
+        let generation = artworkGeneration
+        artworkGenerationLock.unlock()
         item.getArtwork { (image) in
-            if let image = image {
-                let artwork = MPMediaItemArtwork(boundsSize: image.size, requestHandler: { _ in image })
-                self.nowPlayingInfoController.set(keyValue: MediaItemProperty.artwork(artwork))
-            } else {
-                self.nowPlayingInfoController.set(keyValue: MediaItemProperty.artwork(nil))
+            // Artwork may finish on URLSession's background queue. Serialize the
+            // ownership check and system metadata write on main. The lock also
+            // covers invalidation by older bridge calls that run off main.
+            DispatchQueue.main.async {
+                self.artworkGenerationLock.lock()
+                defer { self.artworkGenerationLock.unlock() }
+                guard self.artworkGeneration == generation else { return }
+                if let image = image {
+                    let artwork = MPMediaItemArtwork(boundsSize: image.size, requestHandler: { _ in image })
+                    self.nowPlayingInfoController.set(keyValue: MediaItemProperty.artwork(artwork))
+                } else {
+                    self.nowPlayingInfoController.set(keyValue: MediaItemProperty.artwork(nil))
+                }
             }
         }
     }
 
-    private func setTimePitchingAlgorithmForCurrentItem() {
+    func setTimePitchingAlgorithmForCurrentItem() {
         if let item = currentItem as? TimePitching {
             wrapper.currentItem?.audioTimePitchAlgorithm = item.getPitchAlgorithmType()
         } else {

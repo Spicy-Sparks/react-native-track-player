@@ -1,3 +1,22 @@
+## 4.1.100
+
+### Features
+
+* **android, ios:** `prepareUpcomingTrack(track, expectedOutgoingMediaId, expectedOutgoingUrl)` prepares the next track
+  silently on the idle crossfade player (AVPlayer wrapper on iOS, ExoPlayer on Android), `promotePreparedTrack(id,
+  expectedIncomingMediaId, expectedIncomingUrl)` makes it the current track, held paused, when everything it was staged
+  against still holds, and `cancelUpcomingTrack(id)` drops it. Every failed check answers "not staged" / "not promoted"
+  and the caller loads as before. Requires the `crossfade` player option (two players). On Android a promotion leaves
+  the notification heart to the app (`updateOptions` `heartState`). Measured on Android in Android Auto (Pixel 6a):
+  skip to sound 0.43-0.74 s, was 1.1-1.8 s. Until now shipped only as the apps' patch-package patch.
+
+### Bug Fixes
+
+* **android:** a request to play that comes before JS can hear it (a car or a headset with the app closed) is kept
+  until JS claims it.
+* **android:** a metadata repaint of the current track (`updateNowPlayingMetadata`) keeps its mediaId; it came out with
+  a random one until the next load.
+
 ## 4.1.98
 
 ### Bug Fixes

@@ -61,6 +61,9 @@ export interface Spec extends TurboModule {
     message: string | null,
     actionLabel: string | null,
   ): Promise<void>;
+  prepareUpcomingTrack(track: UnsafeObject, expectedOutgoingMediaId: string, expectedOutgoingUrl: string): Promise<number>;
+  cancelUpcomingTrack(id: number): Promise<void>;
+  promotePreparedTrack(id: number, expectedIncomingMediaId: string, expectedIncomingUrl: string): Promise<boolean>;
   crossFadePrepare(previous: boolean, seekTo?: number): Promise<void>;
   switchExoPlayer(
     fadeDuration: number,
