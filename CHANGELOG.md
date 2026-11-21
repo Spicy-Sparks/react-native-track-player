@@ -1,3 +1,16 @@
+## 4.1.101
+
+### Bug Fixes
+
+* **android:** the placeholder player that `MusicService.onCreate` builds for the MediaSession gets one
+  `MetadataRenderer` instead of the default renderers (MediaCodec audio and video, the video frame-release helper and
+  its VSync thread, text, image, camera motion). Building those on the main thread of a cold start that no JS asked
+  for (a controller bind, a media button) ran low-end Android TV boxes out of time ("Executing service
+  MusicService" ANRs inside `ExoPlayer.Builder.build()`).
+* **android:** until `setupPlayer()` the session refuses media a controller hands over with a URI
+  (`onAddMediaItems`): the placeholder renders nothing, and the player swap dropped it anyway. The play request still
+  reaches JS (`onSetMediaItems` records it first).
+
 ## 4.1.100
 
 ### Features
