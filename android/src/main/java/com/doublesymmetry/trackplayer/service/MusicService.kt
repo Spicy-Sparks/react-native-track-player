@@ -40,6 +40,8 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.util.BitmapLoader
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.PlaybackLooperProvider
+import androidx.media3.exoplayer.RenderersFactory
+import androidx.media3.exoplayer.metadata.MetadataRenderer
 import androidx.media3.session.CommandButton
 import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionCommand
@@ -103,6 +105,20 @@ class MusicService : HeadlessJsMediaService() {
         // never plays anything, so sharing costs nothing. media3's provider is reference
         // counted: the thread starts with the first placeholder and quits with the last.
         private val placeholderLooperProvider = PlaybackLooperProvider()
+
+        // The placeholder gets one renderer, the cheapest there is, instead of the default set.
+        // ExoPlayer refuses to build with none, and the defaults (MediaCodec audio and video
+        // renderers, the video frame-release helper with its VSync thread, text, image, camera
+        // motion) are what onCreate spent its time on in a cold start that no JS asked for: a
+        // controller bind or a media button starting the process. On low-end Android TV boxes
+        // that start ran out of time inside ExoPlayer.Builder.build(), in
+        // DefaultRenderersFactory.buildVideoRenderers (eSound vc 851, "Executing service
+        // MusicService" ANRs, ~460 users in Nov 2026). Nothing is ever rendered by the
+        // placeholder: controllers' media is refused until setupPlayer() swaps the real player in
+        // (onAddMediaItems), and playback is that player's job.
+        private val placeholderRenderers = RenderersFactory { eventHandler, _, _, _, metadataOutput ->
+            arrayOf(MetadataRenderer(metadataOutput, eventHandler.looper))
+        }
 
         // Timber keeps every planted tree in a process-wide list. Planting one per onCreate
         // grew it by one tree per service lifecycle, and each log line then ran through all.
@@ -466,7 +482,7 @@ class MusicService : HeadlessJsMediaService() {
                 Timber.plant(Timber.DebugTree())
             }
             Timber.tag("APM").d("RNTP musicservice created.")
-            fakePlayer = ExoPlayer.Builder(this)
+            fakePlayer = ExoPlayer.Builder(this, placeholderRenderers)
                 .setPlaybackLooperProvider(placeholderLooperProvider)
                 .build()
             mediaSession = buildMediaSession(fakePlayer)
@@ -1822,6 +1838,8 @@ class MusicService : HeadlessJsMediaService() {
         }
     }
 
+    private fun isPlayerSetUp(): Boolean = ::player.isInitialized
+
     // onCreate builds a placeholder ExoPlayer for the MediaSession, and only setupPlayer() used to
     // release it. A service created and destroyed without ever being set up — a controller or
     // media-button bind in the background, which is most starts on Android TV — leaked it, and each
@@ -2463,6 +2481,12 @@ class MusicService : HeadlessJsMediaService() {
         ): ListenableFuture<MutableList<MediaItem>> {
             Timber.tag("APM")
                 .d("addMediaItem: ${controller.packageName}, ${mediaItems.firstOrNull()?.mediaId}, ${mediaItems.size}")
+            // Until setupPlayer() the session drives the placeholder, which renders nothing:
+            // media accepted here would "play" in silence and be dropped by the player swap.
+            // A request to play still reaches JS: onSetMediaItems records it before this runs.
+            if (!isPlayerSetUp()) {
+                return Futures.immediateFailedFuture(UnsupportedOperationException("player not set up"))
+            }
             return super.onAddMediaItems(mediaSession, controller, mediaItems)
         }
 
