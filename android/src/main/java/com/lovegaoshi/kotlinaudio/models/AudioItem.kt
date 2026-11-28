@@ -6,9 +6,9 @@ import android.os.Bundle
 import androidx.core.net.toUri
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import com.doublesymmetry.trackplayer.utils.EmbeddedArtworkFileProvider
 import com.lovegaoshi.kotlinaudio.utils.getEmbeddedBitmapArray
 import com.lovegaoshi.kotlinaudio.utils.saveMediaCoverToPng
-import com.doublesymmetry.trackplayer.utils.EmbeddedArtworkFileProvider
 import java.util.UUID
 
 
@@ -79,10 +79,13 @@ enum class MediaType(val value: String) {
 
 
 
+fun audioItem2MediaItem(audioItem: AudioItem, context: Context? = null): MediaItem =
+    audioItem2MediaItem(audioItem, context, parseEmbeddedArtwork = context != null)
+
 fun audioItem2MediaItem(
     audioItem: AudioItem,
-    context: Context? = null,
-    parseEmbeddedArtwork: Boolean = context != null,
+    context: Context?,
+    parseEmbeddedArtwork: Boolean,
 ): MediaItem {
     // Check if this is a placeholder track (notPlayable flag from TrackAudioItem)
     val isNotPlayable = (audioItem as? com.doublesymmetry.trackplayer.model.TrackAudioItem)?.notPlayable ?: false
