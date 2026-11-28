@@ -6,6 +6,7 @@ import android.os.Bundle
 import androidx.core.net.toUri
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import com.doublesymmetry.trackplayer.utils.EmbeddedArtworkFileProvider
 import com.lovegaoshi.kotlinaudio.utils.getEmbeddedBitmapArray
 import com.lovegaoshi.kotlinaudio.utils.saveMediaCoverToPng
 import java.util.UUID
@@ -78,10 +79,32 @@ enum class MediaType(val value: String) {
 
 
 
-fun audioItem2MediaItem(audioItem: AudioItem, context: Context? = null): MediaItem {
+fun audioItem2MediaItem(audioItem: AudioItem, context: Context? = null): MediaItem =
+    audioItem2MediaItem(audioItem, context, parseEmbeddedArtwork = context != null)
+
+fun audioItem2MediaItem(
+    audioItem: AudioItem,
+    context: Context?,
+    parseEmbeddedArtwork: Boolean,
+): MediaItem {
     // Check if this is a placeholder track (notPlayable flag from TrackAudioItem)
     val isNotPlayable = (audioItem as? com.doublesymmetry.trackplayer.model.TrackAudioItem)?.notPlayable ?: false
-    val hasValidUrl = audioItem.audioUrl.isNotBlank()
+    val localAudio = audioItem.audioUrl.takeIf { it.startsWith("file://") }?.toUri()
+    val embeddedArtwork = getEmbeddedBitmapArray(localAudio?.path)
+    val suppliedArtwork = audioItem.artwork?.takeUnless { it.isBlank() || it == "null" }?.toUri()
+    val mediaStoreArtwork = if (context != null && parseEmbeddedArtwork && localAudio != null) {
+        saveMediaCoverToPng(audioItem.audioUrl, context.contentResolver, audioItem.mediaId ?: audioItem.audioUrl)
+            ?.toUri()?.takeIf { it.scheme != null }
+    } else {
+        null
+    }
+    val currentArtwork = mediaStoreArtwork ?: suppliedArtwork
+    val artworkUri = if (context != null && embeddedArtwork != null &&
+        (currentArtwork?.scheme == null || currentArtwork.scheme == "file")) {
+        EmbeddedArtworkFileProvider.publish(context, embeddedArtwork) ?: currentArtwork
+    } else {
+        currentArtwork
+    }
 
     return MediaItem.Builder()
         .setMediaId(audioItem.mediaId ?: UUID.randomUUID().toString())
@@ -97,18 +120,8 @@ fun audioItem2MediaItem(audioItem: AudioItem, context: Context? = null): MediaIt
             // Mark placeholder tracks as not playable so Android Auto shows them correctly in queue
             .setIsPlayable(true)
             .setIsBrowsable(false)
-            .setArtworkUri((
-                if (context != null && hasValidUrl && audioItem.audioUrl.startsWith("file://")) {
-                    saveMediaCoverToPng(
-                        audioItem.audioUrl,
-                        context.contentResolver,
-                        audioItem.mediaId ?: audioItem.audioUrl
-                    )
-                        ?: audioItem.artwork
-                }
-                else audioItem.artwork)?.toUri())
-            .setArtworkData(if (hasValidUrl && audioItem.audioUrl.startsWith("file://")) getEmbeddedBitmapArray(
-                audioItem.audioUrl.substring(7)) else null, MediaMetadata.PICTURE_TYPE_MEDIA)
+            .setArtworkUri(artworkUri)
+            .setArtworkData(embeddedArtwork, MediaMetadata.PICTURE_TYPE_MEDIA)
             .setExtras(Bundle().apply {
                 audioItem.options?.headers?.let {
                     putSerializable("headers", audioItem.options!!.headers)

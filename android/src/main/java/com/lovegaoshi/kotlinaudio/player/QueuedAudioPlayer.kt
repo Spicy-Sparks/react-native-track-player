@@ -30,7 +30,7 @@ class QueuedAudioPlayer(
     private val queue = LinkedList<MediaItem>()
 
     private fun parseAudioItem(audioItem: AudioItem): MediaItem {
-        return audioItem2MediaItem(audioItem, if (parseEmbeddedArtwork) context else null)
+        return audioItem2MediaItem(audioItem, context, parseEmbeddedArtwork)
     }
 
     var repeatMode: RepeatMode

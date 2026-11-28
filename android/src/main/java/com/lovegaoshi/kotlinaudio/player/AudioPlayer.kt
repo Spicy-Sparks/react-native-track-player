@@ -405,7 +405,7 @@ abstract class AudioPlayer internal constructor(
     open fun load(item: AudioItem) {
         cancelUpcoming()
         setNormalizationGain(item.options?.normalizationGain ?: 1f)
-        players().forEach { p -> p.addMediaItem(audioItem2MediaItem(item)) }
+        players().forEach { p -> p.addMediaItem(audioItem2MediaItem(item, context, parseEmbeddedArtwork = false)) }
         exoPlayer.prepare()
     }
 
