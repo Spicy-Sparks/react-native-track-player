@@ -1,3 +1,4 @@
+#if canImport(UIKit)
 import UIKit
 
 extension UIImage {
@@ -17,3 +18,4 @@ extension UIImage {
         return UIImage(cgImage: cropped, scale: scale, orientation: imageOrientation)
     }
 }
+#endif
