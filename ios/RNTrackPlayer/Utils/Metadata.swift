@@ -56,7 +56,7 @@ struct Metadata {
             currentImageTask = URLSession.shared.dataTask(with: artworkURL.value, completionHandler: { [weak player] (data, _, _) in
                 // URLSession can't handle file:// → read local thumbs directly from disk
                 let data = data ?? (artworkURL.isLocal ? try? Data(contentsOf: artworkURL.value) : nil)
-                if let data = data, let image = UIImage(data: data) {
+                if let data = data, let image = UIImage(data: data)?.squareCropped() {
                     let artwork = MPMediaItemArtwork(boundsSize: image.size, requestHandler: { (size) -> UIImage in
                         return image
                     })

@@ -549,7 +549,7 @@ public class AudioPlayer: AVPlayerWrapperDelegate {
                 self.artworkGenerationLock.lock()
                 defer { self.artworkGenerationLock.unlock() }
                 guard self.artworkGeneration == generation else { return }
-                if let image = image {
+                if let image = image?.squareCropped() {
                     let artwork = MPMediaItemArtwork(boundsSize: image.size, requestHandler: { _ in image })
                     self.nowPlayingInfoController.set(keyValue: MediaItemProperty.artwork(artwork))
                 } else {
