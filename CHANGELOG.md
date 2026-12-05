@@ -1,3 +1,13 @@
+## 4.1.103
+
+### Bug Fixes
+
+* **android:** under the strict focus contract (`android.strictAudioFocus`) only the real call modes (ringtone, in
+  call, in communication, call screening, call redirect, communication redirect) refuse a start while the focus is
+  lent out. The assistant's conversation mode (7, `MODE_ASSISTANT_CONVERSATION`) used to count as a call: a song the
+  driver asked Gemini for in Android Auto loaded but stayed PAUSED, Gemini answered "Something went wrong" after
+  10 s, and the song started only when Gemini released the focus (about 19 s after the request).
+
 ## 4.1.101
 
 ### Bug Fixes
