@@ -19,8 +19,8 @@ interface AudioFocusGateway {
     fun abandon(): Int
 
     /**
-     * Whether a call is up (ringing, in a phone call or a VoIP one): the one time a refused request
-     * means "do not play". Android 15 also refuses every request from an app that is neither on
+     * Whether a call is up (ringing, in a phone call or a VoIP one; see [isCallMode]): the one time a
+     * refused request means "do not play". Android 15 also refuses every request from an app that is neither on
      * screen nor running a foreground service, which is how a background Play starts (media3
      * promotes the service only once playback starts): that refusal must not stop it.
      */
@@ -65,11 +65,37 @@ private class SystemAudioFocusGateway(
 
     override fun callActive(): Boolean {
         val manager = ContextCompat.getSystemService(context, AudioManager::class.java) ?: return false
-        // RINGTONE, IN_CALL, IN_COMMUNICATION and the call-screening/redirect modes of newer
-        // releases: anything but NORMAL is a call in some state.
-        return manager.mode != AudioManager.MODE_NORMAL && manager.mode != AudioManager.MODE_INVALID
+        return isCallMode(manager.mode)
     }
 }
+
+/**
+ * Whether AudioManager's [mode] means a call is up: ringing, a phone call, a VoIP call, or the
+ * call-screening/redirect modes of newer releases.
+ *
+ * Not any mode other than NORMAL. The assistant sets its own mode while it listens and answers
+ * (7, AudioManager.MODE_ASSISTANT_CONVERSATION, hidden from the SDK): Gemini in Android Auto holds
+ * it from the tap on the microphone to the end of its reply. Read as a call, a Play asked for by
+ * the assistant itself ("play X on Lyra", MediaSession playFromSearch) was refused while the focus
+ * was lent out to it; the player reported PAUSED, Gemini gave up after 10 s with "Something went
+ * wrong", and the song started only when Gemini let the focus go (124ckhdh402). A mode added in a
+ * later release is not a call either until it is listed here.
+ */
+fun isCallMode(mode: Int): Boolean = when (mode) {
+    AudioManager.MODE_RINGTONE,
+    AudioManager.MODE_IN_CALL,
+    AudioManager.MODE_IN_COMMUNICATION,
+    MODE_CALL_SCREENING,
+    MODE_CALL_REDIRECT,
+    MODE_COMMUNICATION_REDIRECT -> true
+    else -> false
+}
+
+// AudioManager's values (API 30 and 33), spelled out so the check compiles and runs the same on
+// every SDK level.
+private const val MODE_CALL_SCREENING = 4
+private const val MODE_CALL_REDIRECT = 5
+private const val MODE_COMMUNICATION_REDIRECT = 6
 
 /**
  * What the player does about an audio-focus change: whether it pauses, and what JS hears.

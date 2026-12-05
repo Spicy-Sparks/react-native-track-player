@@ -25,10 +25,13 @@ class FocusManagerTest {
         /** Whether our client is in the system focus stack. */
         var inStack = false
 
-        /** A call is up: AudioManager's mode is not NORMAL. */
+        /** A call is up (a call mode, see [isCallMode]). */
         var inCall = false
 
-        override fun callActive(): Boolean = inCall
+        /** AudioManager's mode, read the way the system gateway reads it. */
+        var mode = AudioManager.MODE_NORMAL
+
+        override fun callActive(): Boolean = inCall || isCallMode(mode)
 
         override fun request(willPauseWhenDucked: Boolean): Int {
             requests++
@@ -599,5 +602,60 @@ class FocusManagerTest {
         focus.enter(AudioPlayerState.READY)
         assertEquals(2, system.requests)
         assertTrue(focus.hasAudioFocus)
+    }
+
+    @Test
+    fun onlyTheCallModesAreACall() {
+        assertTrue(isCallMode(AudioManager.MODE_RINGTONE))
+        assertTrue(isCallMode(AudioManager.MODE_IN_CALL))
+        assertTrue(isCallMode(AudioManager.MODE_IN_COMMUNICATION))
+        assertTrue(isCallMode(4)) // MODE_CALL_SCREENING
+        assertTrue(isCallMode(5)) // MODE_CALL_REDIRECT
+        assertTrue(isCallMode(6)) // MODE_COMMUNICATION_REDIRECT
+        assertFalse(isCallMode(AudioManager.MODE_NORMAL))
+        assertFalse(isCallMode(AudioManager.MODE_INVALID))
+        assertFalse(isCallMode(AudioManager.MODE_CURRENT))
+        // The assistant's conversation (MODE_ASSISTANT_CONVERSATION, hidden), and anything newer.
+        assertFalse(isCallMode(7))
+        assertFalse(isCallMode(8))
+    }
+
+    @Test
+    fun aPlayTheAssistantAsksForWhileItHasTheFocusStarts() {
+        // 124ckhdh402: music playing in Android Auto, the driver asks Gemini for another song.
+        val system = FakeSystem()
+        val focus = manager(system)
+        focus.enter(AudioPlayerState.READY, AudioPlayerState.PLAYING)
+        // Gemini takes AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE and holds its conversation mode until
+        // it has answered.
+        assertTrue(system.voiceNoteStarts(focus)!!.pause)
+        system.mode = 7
+        focus.enter(AudioPlayerState.PAUSED)
+        // Its playFromSearch loads the song and plays it: the start goes ahead at once, without
+        // asking (the focus is the assistant's until it lets it go), so the session reports
+        // PLAYING and Gemini does not time out. It used to be refused as if a call were up.
+        assertTrue(focus.mayStart())
+        assertTrue(focus.enter(AudioPlayerState.LOADING, AudioPlayerState.BUFFERING, AudioPlayerState.READY, AudioPlayerState.PLAYING))
+        assertEquals(1, system.requests)
+        assertTrue(focus.lentOut)
+        // Gemini lets the focus go once the song plays.
+        system.mode = AudioManager.MODE_NORMAL
+        system.callEnds(focus)
+        assertTrue(focus.hasAudioFocus)
+        assertFalse(focus.lentOut)
+    }
+
+    @Test
+    fun aVoipCallStillRefusesAStartWhileItHasTheFocus() {
+        val system = FakeSystem()
+        val focus = manager(system)
+        focus.enter(AudioPlayerState.READY, AudioPlayerState.PLAYING)
+        system.voiceNoteStarts(focus)
+        system.mode = AudioManager.MODE_IN_COMMUNICATION
+        focus.enter(AudioPlayerState.PAUSED)
+        assertFalse(focus.mayStart())
+        assertFalse(focus.enter(AudioPlayerState.READY))
+        assertEquals(1, system.requests)
+        assertEquals(FocusChangeData(true, false, true, denied = true), focus.refusal())
     }
 }
