@@ -815,7 +815,14 @@ class MusicService : HeadlessJsMediaService() {
         if (audioDeviceCallback != null) return
         val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         val cb = object : AudioDeviceCallback() {
+            private var receivedInitialDevices = false
+
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                // Registration reports devices that were already connected.
+                if (!receivedInitialDevices) {
+                    receivedInitialDevices = true
+                    return
+                }
                 val relevant = addedDevices?.any { isAutoResumeRoute(it.type) } == true
                 if (relevant) {
                     routeChangeWindowEndAtMs = SystemClock.elapsedRealtime() + routeChangeWindowMs
@@ -905,11 +912,22 @@ class MusicService : HeadlessJsMediaService() {
             foregroundWatchdogHandler.postDelayed(promoteForPendingStart, FOREGROUND_PROMOTE_FALLBACK_MS)
         }
 
-        val mediaKeyConsumed = if (isMediaButton) onMediaKeyEvent(intent) == true else false
+        val openingFromPlay = isMediaButton && !commandStarted && !::player.isInitialized &&
+            backgrounded && isPlayKey(intent) && mediaButtonKey(intent)?.let {
+                it.action == KeyEvent.ACTION_DOWN && it.repeatCount == 0
+            } == true
+        if (openingFromPlay) {
+            val request = PendingRemoteRequest.record(MusicEvents.BUTTON_PLAY, buttonPlayBundle().apply {
+                putBoolean("coldStart", true)
+            })
+            emit(MusicEvents.BUTTON_PLAY, request)
+        }
+        val mediaKeyConsumed = !openingFromPlay && isMediaButton && onMediaKeyEvent(intent) == true
 
         if (!commandStarted) {
             commandStarted = true
-            super.onStartCommand(intent, flags, startId)
+            // Start the headless JS task without forwarding the already retained key.
+            super.onStartCommand(if (openingFromPlay) null else intent, flags, startId)
         } else if (isMediaButton && !mediaKeyConsumed) {
             // Keycodes onMediaKeyEvent leaves unconsumed must still reach media3 so it can
             // apply its own default for them. Since the one-button media keys are counted
@@ -2177,27 +2195,24 @@ class MusicService : HeadlessJsMediaService() {
         else -> false
     }
 
-    private fun isPlayKey(intent: Intent?): Boolean {
-        val keyEvent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    private fun mediaButtonKey(intent: Intent?): KeyEvent? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent?.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
         } else {
             @Suppress("DEPRECATION")
             intent?.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
         }
-        return when (keyEvent?.keyCode) {
+
+    private fun isPlayKey(intent: Intent?): Boolean =
+        when (mediaButtonKey(intent)?.keyCode) {
             KeyEvent.KEYCODE_MEDIA_PLAY,
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
             KeyEvent.KEYCODE_HEADSETHOOK -> true
             else -> false
         }
-    }
 
     fun onMediaKeyEvent(intent: Intent?): Boolean? {
-        val keyEvent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent?.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
-        } else {
-            intent?.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
-        }
+        val keyEvent = mediaButtonKey(intent)
 
         if (keyEvent?.action == KeyEvent.ACTION_DOWN) {
             return when (keyEvent.keyCode) {
