@@ -9,6 +9,7 @@
 //  - Per-sample coefficient smoothing, two poles (click-free parameter changes)
 //  - Fades (~10 ms) when an effect is switched and between the chain and bypass
 //  - DC blocking filter (removes sub-sonic drift from cascaded IIRs)
+//  - Headroom pre-gain sized to the boosts, so they do not drive the limiter
 //  - Envelope-following true-peak limiter (transparent ceiling protection)
 //  - All-pass-based stereo virtualizer (natural phase-width, no comb filtering)
 //
@@ -141,6 +142,33 @@ public class EqualizerAudioTap: AudioTap {
     private var safetyGain: Double = 1.0
     private var safetyAttCoeff: Double = 0              // computed from look-ahead length
     private var safetyRelCoeff: Double = 0              // computed from sample rate
+
+    // Headroom for the boosts. A band above 0 dB, the bass boost and the loudness shelves add
+    // level, and a modern master already peaks near full scale, so the boosted peaks went
+    // straight into the safety limiter. Its gain is shared by the whole mix and recovers over
+    // ~100 ms, so with even a small bass boost the instrumental dropped whenever the vocals came
+    // in and came back up when they stopped (pumping; Replio 1c46a9f5, ClickUp 124ckhdh3z0).
+    // The chain now starts by lowering the level by the most the active boosts add at any
+    // frequency (their combined response, read on a log-spaced grid), so a boosted peak lands
+    // where the unboosted one did and the limiter is left with the rare overs it is there for.
+    // Cuts need no headroom; balance only attenuates.
+    private static let headroomGridCount = 128
+    private var gridCos1: [Double] = []                // cos(w), sin(w), cos(2w), sin(2w) per grid point
+    private var gridSin1: [Double] = []
+    private var gridCos2: [Double] = []
+    private var gridSin2: [Double] = []
+    private var headroomStale = true                   // a boost's target changed: read the response again
+    private var headroomEQ = false                     // the effects the headroom was worked out for
+    private var headroomBB = false
+    private var headroomLn = false
+    private var headroomGain: Double = 1.0             // the pre-gain the chain moves toward (≤ 1)
+    // The pre-gain as applied, through two one-pole stages: ~3 ms each down, so the level drops
+    // as fast as a boost moves in (coefficient smoothing, effect fades), ~30 ms each up, so it
+    // comes back only once a boost that was switched off has faded out.
+    private var preGainA: Double = 1.0
+    private var preGain: Double = 1.0
+    private var preGainDownCoeff: Double = 1
+    private var preGainUpCoeff: Double = 1
 
     // Coefficient smoothing: per sample, each of the two poles (computed from sample rate)
     private var smoothAlpha: Double = 0.004
@@ -367,6 +395,22 @@ public class EqualizerAudioTap: AudioTap {
         bypassMix = active ? 0 : 1
         settleEffects(eq: isEnabled, bb: isBassBoostEnabled, ln: isLoudnessEnabled,
                       vz: isVirtualizerEnabled, balance: balance)
+
+        // ── Headroom: the grid, and the pre-gain the stream starts at (no ramp) ──
+        let gridTop = min(20000.0, 0.45 * sampleRate)
+        let gridN = Self.headroomGridCount
+        let grid = (0..<gridN).map { k in
+            2.0 * Double.pi * 20.0 * pow(gridTop / 20.0, Double(k) / Double(gridN - 1)) / sampleRate
+        }
+        gridCos1 = grid.map { cos($0) }
+        gridSin1 = grid.map { sin($0) }
+        gridCos2 = grid.map { cos(2 * $0) }
+        gridSin2 = grid.map { sin(2 * $0) }
+        preGainDownCoeff = 1.0 - exp(-1.0 / (0.003 * sampleRate))
+        preGainUpCoeff = 1.0 - exp(-1.0 / (0.030 * sampleRate))
+        refreshHeadroom(eq: isEnabled && nonFlat, bb: isBassBoostEnabled, ln: isLoudnessEnabled)
+        preGainA = headroomGain
+        preGain = headroomGain
         // Separate storage for every channel of each copy: shared (copy-on-write) storage would be
         // detached, i.e. allocated, on the render thread at the first fade. Sized for the largest
         // buffer the tap was told to expect, so process() never has to grow them.
@@ -406,9 +450,9 @@ public class EqualizerAudioTap: AudioTap {
         // Also while bypassed, so the targets an effect is settled on are current. Never waits for
         // the UI thread: if a setter holds the lock, the changes are picked up on the next buffer.
         if paramLock.try() {
-            if needsEQUpdate { refreshEQTargetsLocked(); needsEQUpdate = false }
-            if needsBBUpdate { refreshBBTargetLocked();  needsBBUpdate = false }
-            if needsLnUpdate { refreshLnTargetsLocked(); needsLnUpdate = false }
+            if needsEQUpdate { refreshEQTargetsLocked(); needsEQUpdate = false; headroomStale = true }
+            if needsBBUpdate { refreshBBTargetLocked();  needsBBUpdate = false; headroomStale = true }
+            if needsLnUpdate { refreshLnTargetsLocked(); needsLnUpdate = false; headroomStale = true }
             nonFlatGains = hasNonFlatGains
             paramLock.unlock()
         }
@@ -416,6 +460,7 @@ public class EqualizerAudioTap: AudioTap {
 
         eqOn = isEnabled; bbOn = isBassBoostEnabled; lnOn = isLoudnessEnabled; vzOn = isVirtualizerEnabled
         let balTarget = Double(max(-1, min(1, balance)))
+        refreshHeadroom(eq: eqOn && nonFlat, bb: bbOn, ln: lnOn)
 
         // Only effects that actually modify the signal count as active. An
         // enabled EQ with a flat curve is unity passthrough, so it must NOT
@@ -443,11 +488,18 @@ public class EqualizerAudioTap: AudioTap {
         // settled state.
         if !runChain {
             settleEffects(eq: eqOn, bb: bbOn, ln: lnOn, vz: vzOn, balance: balTarget)
+            preGainA = headroomGain; preGain = headroomGain
             applySafetyLimiter(numberOfFrames: n, buffer: buffer, nCh: nCh)
             return
         }
         restEffectsThatAreOut()
         if mixing { copyIn(buffer, nCh, n, into: &chainDry) }
+
+        // ── Headroom for the boosts (see headroomGain), on the chain only: the dry copy for the
+        // bypass crossfade is taken above. Entering from bypass, nothing of the chain has been
+        // heard yet, so the pre-gain starts where it settles and the crossfade brings it in.
+        if bypassMix >= 1 { preGainA = headroomGain; preGain = headroomGain }
+        applyPreGain(buffer, nCh, n)
 
         // ── 2–5. The filters, Float64. Their coefficients move toward the targets sample by sample
         // inside biquadD; afterwards they are advanced by the same n steps (advanceCoeffs). Moving
@@ -743,6 +795,76 @@ public class EqualizerAudioTap: AudioTap {
             R[i] = Float(wR * (1.0 - apMix) + sigR * apMix)
         }
         vzLevelA = lvlA; vzLevel = lvl
+    }
+
+    /// Works out the pre-gain for the boosts that are on (see headroomGain) when they or their
+    /// levels changed. Runs on the render thread: no allocation, ~1,400 biquad evaluations, and
+    /// only after a change.
+    private func refreshHeadroom(eq: Bool, bb: Bool, ln: Bool) {
+        guard headroomStale || eq != headroomEQ || bb != headroomBB || ln != headroomLn else { return }
+        headroomStale = false
+        headroomEQ = eq; headroomBB = bb; headroomLn = ln
+        let points = min(gridCos1.count, gridSin1.count, gridCos2.count, gridSin2.count)
+        guard eq || bb || ln, points > 0 else { headroomGain = 1; return }
+        var maxDB = 0.0
+        for k in 0..<points {
+            let c1 = gridCos1[k], s1 = gridSin1[k], c2 = gridCos2[k], s2 = gridSin2[k]
+            var db = 0.0
+            if eq {
+                for band in 0..<min(Self.bandCount, eqTgt.count) {
+                    db += Self.responseDB(eqTgt[band], c1, s1, c2, s2)
+                }
+            }
+            if bb { db += Self.responseDB(bbTgt, c1, s1, c2, s2) }
+            if ln {
+                db += Self.responseDB(lnLoTgt, c1, s1, c2, s2)
+                db += Self.responseDB(lnHiTgt, c1, s1, c2, s2)
+            }
+            if db > maxDB { maxDB = db }
+        }
+        headroomGain = pow(10.0, -maxDB / 20.0)
+    }
+
+    /// The gain in dB of one biquad (b0, b1, b2, a1, a2) at the frequency whose cos/sin of w and 2w
+    /// are given: |b0 + b1·e^-jw + b2·e^-2jw| / |1 + a1·e^-jw + a2·e^-2jw|.
+    private static func responseDB(_ c: [Double], _ c1: Double, _ s1: Double, _ c2: Double, _ s2: Double) -> Double {
+        guard c.count >= 5 else { return 0 }
+        let nr = c[0] + c[1] * c1 + c[2] * c2, ni = c[1] * s1 + c[2] * s2
+        let dr = 1.0 + c[3] * c1 + c[4] * c2, di = c[3] * s1 + c[4] * s2
+        let num = nr * nr + ni * ni, den = dr * dr + di * di
+        guard num > 0, den > 0 else { return 0 }
+        return 10.0 * log10(num / den)
+    }
+
+    /// Scales the chain's input by the pre-gain, which follows headroomGain through two one-pole
+    /// stages (see preGain). Every channel runs the same trajectory.
+    private func applyPreGain(_ buffer: UnsafeMutableAudioBufferListPointer, _ nCh: Int, _ n: Int) {
+        let t = headroomGain
+        if preGainA == t && preGain == t {
+            if t == 1 { return }
+            for ch in 0..<nCh {
+                guard let data = buffer[ch].mData else { continue }
+                let samples = data.assumingMemoryBound(to: Float.self)
+                for i in 0..<n { samples[i] = Float(Double(samples[i]) * t) }
+            }
+            return
+        }
+        let k = t < preGain ? preGainDownCoeff : preGainUpCoeff
+        var a = preGainA, g = preGain
+        for ch in 0..<nCh {
+            guard let data = buffer[ch].mData else { continue }
+            let samples = data.assumingMemoryBound(to: Float.self)
+            a = preGainA; g = preGain
+            for i in 0..<n {
+                a += k * (t - a)
+                g += k * (a - g)
+                samples[i] = Float(Double(samples[i]) * g)
+            }
+        }
+        if nCh == 0 { return }
+        // Close enough to stop ramping (far below what a Float sample can show).
+        if abs(t - a) < 1e-9 && abs(t - g) < 1e-9 { a = t; g = t }
+        preGainA = a; preGain = g
     }
 
     /// Transparent look-ahead peak limiter. Linked across channels (one shared
