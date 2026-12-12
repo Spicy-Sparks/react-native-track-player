@@ -8,6 +8,8 @@
 // 2. Switching: effects switched and moved mid-stream, three buffer sizes. No click (largest
 //    second difference after an event no larger than the signal's own) and no sample above the
 //    limiter's ceiling (the boosts no longer drive it).
+// 3. Re-prepare: one tap prepared again (the next item, a crossfade tap reused) after its gains and
+//    the sample rate changed while it was unprepared. Its headroom must follow, as on a fresh tap.
 import Foundation
 import AVFoundation
 
@@ -115,5 +117,41 @@ for block in [64, 512, 4096] {
             ok ? "PASS" : "FAIL", name as NSString, block, worst, own, overMs))
     }
 }
+func steady60(_ tap: EqualizerAudioTap, rate: Double) -> Double {
+    var d = desc; d.mSampleRate = rate
+    tap.prepare(description: d)
+    let block = 1024, total = Int(rate) * 2
+    var out = [Float](repeating: 0, count: total)
+    let abl = AudioBufferList.allocate(maximumBuffers: 2)
+    let l = UnsafeMutablePointer<Float>.allocate(capacity: block)
+    let r = UnsafeMutablePointer<Float>.allocate(capacity: block)
+    var i = 0
+    while i < total {
+        let n = min(block, total - i)
+        for k in 0..<n { let v = Float(0.5 * sin(2 * .pi * 60 * Double(i + k) / rate)); l[k] = v; r[k] = v }
+        abl[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(n * 4), mData: UnsafeMutableRawPointer(l))
+        abl[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(n * 4), mData: UnsafeMutableRawPointer(r))
+        tap.process(numberOfFrames: n, buffer: abl)
+        for k in 0..<n { out[i + k] = l[k] }
+        i += n
+    }
+    tap.unprepare()
+    let len = Int(rate) / 2, start = total - len, w = 2 * Double.pi * 60 / rate, c = 2 * cos(w)
+    var s1 = 0.0, s2 = 0.0
+    for j in start..<total { let s0 = Double(out[j]) + c * s1 - s2; s2 = s1; s1 = s0 }
+    let re = s1 - s2 * cos(w), im = s2 * sin(w)
+    return 2 * sqrt(re * re + im * im) / Double(len)
+}
+let reused = EqualizerAudioTap(); reused.isEnabled = true; reused.setGain(band: 0, gainDB: 2); reused.initialize()
+_ = steady60(reused, rate: 44100)
+reused.setGain(band: 0, gainDB: 12)
+let reusedLevel = steady60(reused, rate: 48000)
+let fresh = EqualizerAudioTap(); fresh.isEnabled = true; fresh.setGain(band: 0, gainDB: 12); fresh.initialize()
+let freshLevel = steady60(fresh, rate: 48000)
+let reprepareOK = abs(db(reusedLevel) - db(freshLevel)) <= 0.1
+if !reprepareOK { failures += 1 }
+print(String(format: "%@ re-prepare 60 Hz +2 dB at 44.1 kHz, then +12 dB at 48 kHz: %.2f dBFS (fresh tap: %.2f dBFS)",
+    reprepareOK ? "PASS" : "FAIL", db(reusedLevel), db(freshLevel)))
+
 print(failures == 0 ? "iOS equalizer headroom: all checks passed" : "iOS equalizer headroom: \(failures) check(s) failed")
 exit(failures == 0 ? 0 : 1)

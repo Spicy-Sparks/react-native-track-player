@@ -408,6 +408,9 @@ public class EqualizerAudioTap: AudioTap {
         gridSin2 = grid.map { sin(2 * $0) }
         preGainDownCoeff = 1.0 - exp(-1.0 / (0.003 * sampleRate))
         preGainUpCoeff = 1.0 - exp(-1.0 / (0.030 * sampleRate))
+        // Always read afresh: the targets were just rebuilt, and the tap may be prepared again
+        // (another track, a crossfade tap reused) after its gains or the sample rate changed.
+        headroomStale = true
         refreshHeadroom(eq: isEnabled && nonFlat, bb: isBassBoostEnabled, ln: isLoudnessEnabled)
         preGainA = headroomGain
         preGain = headroomGain

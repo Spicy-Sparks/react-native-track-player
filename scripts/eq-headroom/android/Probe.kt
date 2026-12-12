@@ -65,6 +65,30 @@ fun pumping(bass: Double, vocal: Double, setup: (EqualizerAudioProcessor) -> Uni
 }
 
 @UnstableApi
+fun steady60(p: EqualizerAudioProcessor, rate: Int): Double {
+    p.configure(AudioProcessor.AudioFormat(rate, 2, C.ENCODING_PCM_FLOAT))
+    p.flush()
+    val total = rate * 2
+    val out = FloatArray(total)
+    var i = 0; var o = 0
+    while (i < total) {
+        val n = min(1024, total - i)
+        val bb = ByteBuffer.allocateDirect(n * 8).order(ByteOrder.nativeOrder())
+        for (k in 0 until n) { val v = (0.5 * sin(2 * PI * 60 * (i + k) / rate)).toFloat(); bb.putFloat(v); bb.putFloat(v) }
+        bb.flip()
+        p.queueInput(bb)
+        val res = p.output
+        while (res.remaining() >= 8 && o < total) { out[o++] = res.float; res.float }
+        i += n
+    }
+    val len = rate / 2; val start = o - len; val w = 2 * PI * 60 / rate; val c = 2 * cos(w)
+    var s1 = 0.0; var s2 = 0.0
+    for (j in start until o) { val s0 = out[j] + c * s1 - s2; s2 = s1; s1 = s0 }
+    val re = s1 - s2 * cos(w); val im = s2 * sin(w)
+    return 2 * sqrt(re * re + im * im) / len
+}
+
+@UnstableApi
 fun main() {
     for ((label, bass, vocal) in listOf(Triple("mix peaking -2.5 dBFS", 0.40, 0.35), Triple("hot mix peaking -0.4 dBFS", 0.50, 0.45))) {
         val flat = pumping(bass, vocal) { }
@@ -107,6 +131,18 @@ fun main() {
                 if (ok) "PASS" else "FAIL", name, block, worst, own, overMs))
         }
     }
+    // Re-prepare: one processor configured again (the next item, a new format) after its gains and the
+    // sample rate changed in between. Its headroom must follow, as on a fresh processor.
+    val reused = EqualizerAudioProcessor().apply { isEnabled = true; setGain(0, 2f) }
+    steady60(reused, 44100)
+    reused.setGain(0, 12f)
+    val reusedLevel = steady60(reused, 48000)
+    val freshLevel = steady60(EqualizerAudioProcessor().apply { isEnabled = true; setGain(0, 12f) }, 48000)
+    val reprepareOK = abs(db(reusedLevel) - db(freshLevel)) <= 0.1
+    if (!reprepareOK) failures++
+    println(String.format("%s re-prepare 60 Hz +2 dB at 44.1 kHz, then +12 dB at 48 kHz: %.2f dBFS (fresh processor: %.2f dBFS)",
+        if (reprepareOK) "PASS" else "FAIL", db(reusedLevel), db(freshLevel)))
+
     println(if (failures == 0) "Android equalizer headroom: all checks passed" else "Android equalizer headroom: $failures check(s) failed")
     exitProcess(if (failures == 0) 0 else 1)
 }
