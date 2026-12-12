@@ -18,6 +18,7 @@ import kotlin.math.*
  *  - Stereo virtualizer (mid-side + cross-channel all-pass)
  *  - Per-sample coefficient smoothing, two poles (click-free parameter changes)
  *  - Per-effect fade in/out when an effect is switched (~10 ms, click-free)
+ *  - Headroom pre-gain sized to the boosts, so they do not drive the limiter
  *  - DC blocking filter (removes sub-sonic drift)
  *  - Transparent look-ahead true-peak safety limiter (always on)
  *  - Denormal flush (prevents FPU slowdown on ARM)
@@ -51,6 +52,7 @@ class EqualizerAudioProcessor : BaseAudioProcessor() {
         // ── Processing constants ──
         private const val DC_R = 0.9995          // ~3.5 Hz cutoff at 44.1 kHz
         private const val SAFETY_CEILING = 0.794 // ≈ -2 dBFS ceiling (head-room for AAC inter-sample overshoot)
+        private const val HEADROOM_GRID_COUNT = 128 // log-spaced points the boosts' response is read on
         private const val DENORM_THRESH = 1e-15
 
         private val UNITY = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 0.0)
@@ -182,6 +184,38 @@ class EqualizerAudioProcessor : BaseAudioProcessor() {
     private var safetyGain = 1.0
     private var safetyAttCoeff = 0.0
     private var safetyRelCoeff = 0.0
+
+    // Headroom for the boosts. A band above 0 dB, the bass boost and the loudness shelves add
+    // level, and a modern master already peaks near full scale, so the boosted peaks went
+    // straight into the safety limiter. Its gain is shared by the whole mix and recovers over
+    // ~100 ms, so with even a small bass boost the instrumental dropped whenever the vocals came
+    // in and came back up when they stopped (pumping; Replio 1c46a9f5, ClickUp 124ckhdh3z0, seen
+    // on iOS, same design here). The chain now starts by lowering the level by the most the
+    // active boosts add at any frequency (their combined response), so a boosted peak lands
+    // where the unboosted one did and the limiter is left with the rare overs it is there for.
+    // Cuts need no headroom; the virtualizer and the balance processor add no level per band.
+    private var gridCos1 = DoubleArray(0) // cos(w), sin(w), cos(2w), sin(2w) per grid point
+    private var gridSin1 = DoubleArray(0)
+    private var gridCos2 = DoubleArray(0)
+    private var gridSin2 = DoubleArray(0)
+    // The targets and switches the headroom was worked out for (the setters replace a target
+    // array instead of writing into it, so identity says whether it changed).
+    private val headroomEqT = arrayOfNulls<DoubleArray>(BAND_COUNT)
+    private var headroomBbT: DoubleArray? = null
+    private var headroomLnLoT: DoubleArray? = null
+    private var headroomLnHiT: DoubleArray? = null
+    private var headroomEQ = false
+    private var headroomBB = false
+    private var headroomLn = false
+    private var headroomStale = true
+    private var headroomGain = 1.0 // the pre-gain the chain moves toward (≤ 1)
+    // The pre-gain as applied, through two one-pole stages: ~3 ms each down, so the level drops
+    // as fast as a boost moves in (coefficient smoothing, effect fades), ~30 ms each up, so it
+    // comes back only once a boost that was switched off has faded out.
+    private var preGainA = 1.0
+    private var preGain = 1.0
+    private var preGainDownCoeff = 1.0
+    private var preGainUpCoeff = 1.0
     // Frames of fade-in left after a flush, and its length. See onFlush.
     private var fadeInLeft = 0
     private var fadeInFrames = 0
@@ -381,6 +415,21 @@ class EqualizerAudioProcessor : BaseAudioProcessor() {
         bypassMix = if (effectsActive()) 0.0 else 1.0
         settleEffects(isEnabled, isBassBoostEnabled, isLoudnessEnabled, isVirtualizerEnabled)
 
+        // Headroom: the grid for this rate, and the pre-gain the stream starts at (no ramp)
+        val gridTop = min(20000.0, 0.45 * sampleRate)
+        val w = DoubleArray(HEADROOM_GRID_COUNT) { k ->
+            2.0 * PI * 20.0 * (gridTop / 20.0).pow(k.toDouble() / (HEADROOM_GRID_COUNT - 1)) / sampleRate
+        }
+        gridCos1 = DoubleArray(w.size) { cos(w[it]) }
+        gridSin1 = DoubleArray(w.size) { sin(w[it]) }
+        gridCos2 = DoubleArray(w.size) { cos(2.0 * w[it]) }
+        gridSin2 = DoubleArray(w.size) { sin(2.0 * w[it]) }
+        preGainDownCoeff = 1.0 - exp(-1.0 / (0.003 * sampleRate))
+        preGainUpCoeff = 1.0 - exp(-1.0 / (0.030 * sampleRate))
+        headroomStale = true
+        refreshHeadroom(isEnabled && hasNonFlatGains, isBassBoostEnabled, isLoudnessEnabled)
+        preGainA = headroomGain; preGain = headroomGain
+
         fadeInFrames = max(1, (sampleRate * 0.003).toInt()) // ~3 ms
     }
 
@@ -431,6 +480,8 @@ class EqualizerAudioProcessor : BaseAudioProcessor() {
         // A discontinuity starts clean (and faded in): no crossfade carries over it.
         bypassMix = if (effectsActive() || bypassTailFrames > 0) 0.0 else 1.0
         settleEffects(isEnabled, isBassBoostEnabled, isLoudnessEnabled, isVirtualizerEnabled)
+        refreshHeadroom(isEnabled && hasNonFlatGains, isBassBoostEnabled, isLoudnessEnabled)
+        preGainA = headroomGain; preGain = headroomGain
         for (line in safetyDelay) line.fill(0.0)
         safetyPos = 0
         safetyGain = 1.0
@@ -450,7 +501,9 @@ class EqualizerAudioProcessor : BaseAudioProcessor() {
         // Bluetooth/AAC path from inter-sample clipping.
         eqOn = isEnabled; bbOn = isBassBoostEnabled; lnOn = isLoudnessEnabled; vzOn = isVirtualizerEnabled
         snapshotTargets()
-        val effectsActive = (eqOn && hasNonFlatGains) || bbOn || lnOn || vzOn
+        val nonFlat = hasNonFlatGains
+        refreshHeadroom(eqOn && nonFlat, bbOn, lnOn)
+        val effectsActive = (eqOn && nonFlat) || bbOn || lnOn || vzOn
 
         // Run the colouring chain when effects are active, plus a short tail
         // afterwards: the effect switched off last fades out of the chain (see
@@ -477,6 +530,7 @@ class EqualizerAudioProcessor : BaseAudioProcessor() {
             restEffectsThatAreOut()
         } else {
             settleEffects(eqOn, bbOn, lnOn, vzOn)
+            preGainA = headroomGain; preGain = headroomGain
         }
 
         when (inputAudioFormat.encoding) {
@@ -547,6 +601,11 @@ class EqualizerAudioProcessor : BaseAudioProcessor() {
     // The filters' coefficients move toward their targets sample by sample inside biquadBlock, and
     // are then advanced by the same steps (advanceCoeffs).
     private fun applyChain(buf: Array<DoubleArray>, nCh: Int, frameCount: Int) {
+        // Headroom for the boosts (see headroomGain). The dry copy for the bypass crossfade is
+        // taken before the chain. Entering from bypass, nothing of the chain has been heard yet,
+        // so the pre-gain starts where it settles and the crossfade brings it in.
+        if (bypassMix >= 1.0) { preGainA = headroomGain; preGain = headroomGain }
+        applyPreGain(buf, nCh, frameCount)
         eqMix = stage(buf, nCh, frameCount, eqMix, eqOn) {
             for (ch in 0 until nCh) {
                 val chIdx = ch.coerceAtMost(eqZ[0].size - 1)
@@ -671,6 +730,65 @@ class EqualizerAudioProcessor : BaseAudioProcessor() {
             for (ch in 0 until nCh) buf[ch][frame] = buf[ch][frame] * (1.0 - w) + dry[ch][frame] * w
         }
         bypassMix = mix
+    }
+
+    // Works out the pre-gain for the boosts that are on (see headroomGain) when they, or the
+    // targets they were designed with, changed.
+    private fun refreshHeadroom(eq: Boolean, bb: Boolean, ln: Boolean) {
+        var changed = headroomStale || eq != headroomEQ || bb != headroomBB || ln != headroomLn ||
+            bbT !== headroomBbT || lnLoT !== headroomLnLoT || lnHiT !== headroomLnHiT
+        for (band in 0 until BAND_COUNT) if (eqT[band] !== headroomEqT[band]) changed = true
+        if (!changed) return
+        headroomStale = false
+        headroomEQ = eq; headroomBB = bb; headroomLn = ln
+        for (band in 0 until BAND_COUNT) headroomEqT[band] = eqT[band]
+        headroomBbT = bbT; headroomLnLoT = lnLoT; headroomLnHiT = lnHiT
+        if (!(eq || bb || ln) || gridCos1.isEmpty()) { headroomGain = 1.0; return }
+        var maxDB = 0.0
+        for (k in gridCos1.indices) {
+            val c1 = gridCos1[k]; val s1 = gridSin1[k]; val c2 = gridCos2[k]; val s2 = gridSin2[k]
+            var db = 0.0
+            if (eq) for (band in 0 until BAND_COUNT) db += responseDB(eqT[band], c1, s1, c2, s2)
+            if (bb) db += responseDB(bbT, c1, s1, c2, s2)
+            if (ln) {
+                db += responseDB(lnLoT, c1, s1, c2, s2)
+                db += responseDB(lnHiT, c1, s1, c2, s2)
+            }
+            if (db > maxDB) maxDB = db
+        }
+        headroomGain = 10.0.pow(-maxDB / 20.0)
+    }
+
+    // The gain in dB of one biquad (b0, b1, b2, a1, a2) at the frequency whose cos/sin of w and 2w
+    // are given: |b0 + b1·e^-jw + b2·e^-2jw| / |1 + a1·e^-jw + a2·e^-2jw|.
+    private fun responseDB(c: DoubleArray, c1: Double, s1: Double, c2: Double, s2: Double): Double {
+        if (c.size < 5) return 0.0
+        val nr = c[0] + c[1] * c1 + c[2] * c2; val ni = c[1] * s1 + c[2] * s2
+        val dr = 1.0 + c[3] * c1 + c[4] * c2; val di = c[3] * s1 + c[4] * s2
+        val num = nr * nr + ni * ni; val den = dr * dr + di * di
+        if (num <= 0.0 || den <= 0.0) return 0.0
+        return 10.0 * log10(num / den)
+    }
+
+    // Scales the chain's input by the pre-gain, which follows headroomGain through two one-pole
+    // stages (see preGain). Every channel gets the same gain per frame.
+    private fun applyPreGain(buf: Array<DoubleArray>, nCh: Int, frameCount: Int) {
+        val t = headroomGain
+        if (preGainA == t && preGain == t) {
+            if (t == 1.0) return
+            for (ch in 0 until nCh) { val x = buf[ch]; for (i in 0 until frameCount) x[i] *= t }
+            return
+        }
+        val k = if (t < preGain) preGainDownCoeff else preGainUpCoeff
+        var a = preGainA; var g = preGain
+        for (i in 0 until frameCount) {
+            a += k * (t - a)
+            g += k * (a - g)
+            for (ch in 0 until nCh) buf[ch][i] *= g
+        }
+        // Close enough to stop ramping (far below what a sample can show).
+        if (abs(t - a) < 1e-9 && abs(t - g) < 1e-9) { a = t; g = t }
+        preGainA = a; preGain = g
     }
 
     private fun effectsActive(): Boolean = (isEnabled && hasNonFlatGains) ||
