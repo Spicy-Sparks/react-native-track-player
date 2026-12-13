@@ -117,7 +117,7 @@ public abstract class HeadlessJsMediaService : MediaLibraryService(), HeadlessJs
     override fun onDestroy() {
         super.onDestroy()
 
-        reactContext?.let { context ->
+        existingReactContext?.let { context ->
             val headlessJsTaskContext = getInstance(context)
             headlessJsTaskContext.removeTaskEventListener(this)
         }
@@ -159,6 +159,15 @@ public abstract class HeadlessJsMediaService : MediaLibraryService(), HeadlessJs
      */
     protected val reactHost: ReactHost?
         get() = (application as ReactApplication).reactHost
+
+    /** Event delivery and cleanup must not start a lazy host. Tasks still use [reactContext]. */
+    protected val existingReactContext: ReactContext?
+        @SuppressLint("VisibleForTests")
+        get() = if (ReactNativeFeatureFlags.enableBridgelessArchitecture()) {
+            (application as ReactApplication).reactHostForEvent()?.currentReactContext
+        } else {
+            reactContext
+        }
 
     protected val reactContext: ReactContext?
         @SuppressLint("VisibleForTests")

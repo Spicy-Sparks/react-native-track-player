@@ -1734,16 +1734,17 @@ class MusicService : HeadlessJsMediaService() {
     @SuppressLint("VisibleForTests")
     @MainThread
     fun emit(event: String, data: Bundle? = null) {
-        reactContext?.emitDeviceEvent(event, data?.let { Arguments.fromBundle(it) })
+        existingReactContext?.emitDeviceEvent(event, data?.let { Arguments.fromBundle(it) })
     }
 
     @SuppressLint("VisibleForTests")
     @MainThread
     private fun emitList(event: String, data: List<Bundle> = emptyList()) {
+        val context = existingReactContext ?: return
         val payload = Arguments.createArray()
         data.forEach { payload.pushMap(Arguments.fromBundle(it)) }
 
-        reactContext?.emitDeviceEvent(event, payload)
+        context.emitDeviceEvent(event, payload)
     }
 
     override fun getTaskConfig(intent: Intent?): HeadlessJsTaskConfig {
