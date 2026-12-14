@@ -1,3 +1,24 @@
+# 4.1.107: background start after a web page song (124ckhdhant)
+
+Device logs (iPhone 14 Pro, Lyra QA 1.4.39.10, Home button pressed during a
+streamed song followed by an imported file): the page's WebKit process ended its
+session, Lyra's activation then failed (`Failed to restore the audio session`, -50) and
+audiomxd refused the AVPlayer session with -12985 "Cannot interrupt others" after
+`isAppAllowedToInitiatePlayback: appBundleID cannot be nil!`. The Now Playing app was
+the WebKit process. The same sequence with the app open played normally.
+
+`configureAudioSession` now separates the category from the activation. When only the
+activation fails, the app is not active and no other audio is playing, it activates the
+same category with `.mixWithOthers` and asks the player to start again (same intent,
+no new event). While the app stays in the background it keeps mixing; on
+`didBecomeActive` it applies the configured options again. A refused category still
+never activates, and the foreground path is unchanged.
+
+Validation: `python3 scripts/test-ios-audio-session.py` passes 19/19 checks (the ten
+earlier ones and nine for the fallback). The new UIKit and AVFAudio calls typecheck
+against the iOS and tvOS SDKs. Not yet verified on a device: that iOS lets the mixable
+session start in the background, and what the lock screen shows while it is mixable.
+
 # 4.1.99: audio session restoration (124ckhdg447)
 
 `play()` and `setPlayWhenReady(true)` restore the configured music audio session

@@ -62,6 +62,12 @@ public class RNTrackPlayer: NSObject, AudioSessionControllerDelegate {
     // AirPlay to WIIM Ultra not working). Callers can still override by
     // passing iosCategoryOptions from JS.
     private var sessionCategoryOptions: AVAudioSession.CategoryOptions = [.allowAirPlay, .allowBluetoothA2DP]
+    // True while the player runs on the mixable session it fell back to in the
+    // background (see startOnMixableSessionInBackground).
+    private var usesBackgroundMixFallback = false
+    // Kept from UIApplication notifications on the main thread. It starts true
+    // so nothing falls back before the first reading.
+    private var applicationIsActive = true
 
     // Marks the brief window after an audio route change (e.g. CarPlay/Bluetooth connect)
     // during which iOS may auto-issue a play command. Used to tag RemotePlay with
@@ -84,6 +90,21 @@ public class RNTrackPlayer: NSObject, AudioSessionControllerDelegate {
             object: nil
         )
         DispatchQueue.main.async { [weak self] in self?.handleVideoOnScreenChanged() }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleApplicationDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleApplicationWillResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
+        DispatchQueue.main.async { [weak self] in
+            self?.applicationIsActive = UIApplication.shared.applicationState == .active
+        }
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleAudioRouteChange(_:)),
@@ -118,6 +139,8 @@ public class RNTrackPlayer: NSObject, AudioSessionControllerDelegate {
     deinit {
         NotificationCenter.default.removeObserver(self, name: AVAudioSession.routeChangeNotification, object: nil)
         NotificationCenter.default.removeObserver(self, name: .RNTPVideoOnScreenChanged, object: nil)
+        NotificationCenter.default.removeObserver(self, name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: UIApplication.willResignActiveNotification, object: nil)
         if #available(iOS 18.0, tvOS 18.0, macOS 15.0, *) {
             NotificationCenter.default.removeObserver(
                 self,
@@ -446,26 +469,78 @@ public class RNTrackPlayer: NSObject, AudioSessionControllerDelegate {
         // deactivate the session when there is no current item to be played
         if (player.currentItem == nil) {
             try? audioSessionController.deactivateSession()
+            usesBackgroundMixFallback = false
             return
         }
-        
+
         // activate the audio session when there is an item to be played
         // and the player has been configured to start when it is ready loading:
         if (player.playWhenReady) {
+            // Stay on the mixable fallback while the app is still in the
+            // background: the configured session would be refused the same way.
+            let keepMixing = usesBackgroundMixFallback && !applicationIsActive
             do {
                 // Restore the music category before activation. A call or another
                 // audio owner may have left the process on a communication route.
-                if #available(iOS 11.0, *) {
-                    try AVAudioSession.sharedInstance().setCategory(sessionCategory, mode: sessionCategoryMode, policy: sessionCategoryPolicy, options: sessionCategoryOptions)
-                } else {
-                    try AVAudioSession.sharedInstance().setCategory(sessionCategory, mode: sessionCategoryMode, options: sessionCategoryOptions)
-                }
-                try audioSessionController.activateSession()
+                try setMusicCategory(mixing: keepMixing)
             } catch {
                 // Do not activate an old category if restoring the music route failed.
                 print("[RNTrackPlayer] Failed to restore the audio session: \(error)")
+                return
+            }
+            do {
+                try audioSessionController.activateSession()
+                usesBackgroundMixFallback = keepMixing
+            } catch {
+                print("[RNTrackPlayer] Failed to restore the audio session: \(error)")
+                if !keepMixing { startOnMixableSessionInBackground() }
             }
         }
+    }
+
+    private func setMusicCategory(mixing: Bool) throws {
+        let options = mixing ? sessionCategoryOptions.union(.mixWithOthers) : sessionCategoryOptions
+        if #available(iOS 11.0, *) {
+            try AVAudioSession.sharedInstance().setCategory(sessionCategory, mode: sessionCategoryMode, policy: sessionCategoryPolicy, options: options)
+        } else {
+            try AVAudioSession.sharedInstance().setCategory(sessionCategory, mode: sessionCategoryMode, options: options)
+        }
+    }
+
+    // iOS refuses to make a non-mixable session active while the app is in the
+    // background unless the app is the Now Playing app ("cannot interrupt
+    // others"). After a song played by a web page in the same app, the page's
+    // WebKit process holds Now Playing, so a local file that comes next with
+    // the app in the background stayed silent until the app was opened. A
+    // mixable session is not held to that rule: start on one, and take the
+    // configured session back once the app is active again.
+    private func startOnMixableSessionInBackground() {
+        // Never over someone else's audio, such as a call or another app.
+        guard !applicationIsActive, !audioSessionController.isOtherAudioPlaying else { return }
+        do {
+            try setMusicCategory(mixing: true)
+            try audioSessionController.activateSession()
+        } catch {
+            print("[RNTrackPlayer] Mixable audio session refused in the background: \(error)")
+            try? setMusicCategory(mixing: false)
+            return
+        }
+        usesBackgroundMixFallback = true
+        print("[RNTrackPlayer] Playing on a mixable audio session until the app is active")
+        // The player may have dropped its rate when its start was refused. The
+        // play intent is already true, so this asks again without a new event.
+        player.play()
+    }
+
+    @objc private func handleApplicationDidBecomeActive() {
+        applicationIsActive = true
+        // Take the configured session back, so the player is the Now Playing
+        // app again with its lock screen and Control Center controls.
+        if usesBackgroundMixFallback { configureAudioSession() }
+    }
+
+    @objc private func handleApplicationWillResignActive() {
+        applicationIsActive = false
     }
 
     private func playWithAudioSession() {
