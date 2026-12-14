@@ -1,3 +1,14 @@
+## 4.1.107
+
+### Bug Fixes
+
+* **ios:** a start that iOS refuses in the background falls back to a mixable audio session. iOS makes a non-mixable
+  session active from the background only for the Now Playing app ("cannot interrupt others"). When a song played by
+  a web page in the same app came first, the page's WebKit process held Now Playing, so the local file that followed
+  with the app in the background loaded and stayed silent at 0:00 until the app was opened. The fallback applies only
+  while the app is not active and no other audio (a call, another app) is playing; the player takes the configured
+  session back, and with it Now Playing, as soon as the app is active again.
+
 ## 4.1.103
 
 ### Bug Fixes
