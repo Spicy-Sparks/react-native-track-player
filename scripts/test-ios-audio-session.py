@@ -2,8 +2,9 @@
 """Execute the production RNTrackPlayer audio-session methods with Swift test doubles.
 
 No AVPlayer or head-unit behavior is simulated. These checks cover bridge control
-flow, category-before-activation ordering, the interruption event contract and the
-mixable fallback for a start iOS refuses in the background.
+flow, category-before-activation ordering, the interruption event contract, the
+mixable fallback for a start iOS refuses in the background (activation or category
+change refused) and the mixable category prepared when the app leaves the foreground.
 """
 from pathlib import Path
 import subprocess
@@ -31,8 +32,11 @@ methods = [method('private func configureAudioSession()'),
 if 'private func playWithAudioSession()' in source:
     methods.append(method('private func playWithAudioSession()'))
 for optional in ['private func setMusicCategory(mixing:',
+                 'private func logAudioSessionFailure(',
                  'private func startOnMixableSessionInBackground()',
-                 '@objc private func handleApplicationDidBecomeActive()']:
+                 'private func prepareMixableSessionForBackground()',
+                 '@objc private func handleApplicationDidBecomeActive()',
+                 '@objc private func handleApplicationWillResignActive()']:
     if optional in source:
         methods.append(method(optional))
 
@@ -45,7 +49,7 @@ enum InterruptionType { case began; case ended(shouldResume: Bool) }
 enum EventType { case RemoteDuck }
 enum TestFailure: Error { case category; case activation }
 final class AVAudioSession {
-    enum Category { case playback }
+    enum Category { case playback; case soloAmbient }
     enum Mode { case `default` }
     enum RouteSharingPolicy { case `default` }
     struct CategoryOptions: OptionSet {
@@ -55,12 +59,24 @@ final class AVAudioSession {
     static let shared = AVAudioSession()
     static func sharedInstance() -> AVAudioSession { shared }
     var calls: [String] = []
+    // rejectCategory refuses every category change, as iOS did in the
+    // background after a web page of the app played; rejectNonMixableCategory
+    // refuses only the non-mixable one.
     var rejectCategory = false
+    var rejectNonMixableCategory = false
     var mixing = false
+    var category = Category.soloAmbient
+    var mode = Mode.default
+    var categoryOptions = CategoryOptions(rawValue: 0)
+    var secondaryAudioShouldBeSilencedHint = false
     func setCategory(_ category: Category, mode: Mode, options: CategoryOptions) throws {
-        mixing = options.contains(.mixWithOthers)
-        calls.append(mixing ? "mixable-category" : "category")
-        if rejectCategory { throw TestFailure.category }
+        let mixable = options.contains(.mixWithOthers)
+        calls.append(mixable ? "mixable-category" : "category")
+        if rejectCategory || (rejectNonMixableCategory && !mixable) { throw TestFailure.category }
+        mixing = mixable
+        self.category = category
+        self.mode = mode
+        categoryOptions = options
     }
     func setCategory(_ category: Category, mode: Mode, policy: RouteSharingPolicy, options: CategoryOptions) throws {
         try setCategory(category, mode: mode, options: options)
@@ -99,6 +115,7 @@ final class Module {
     let sessionCategoryOptions = AVAudioSession.CategoryOptions(rawValue: 0)
     var shouldResumePlaybackAfterInterruptionEnds = false
     var usesBackgroundMixFallback = false
+    var preparedBackgroundMix = false
     var applicationIsActive = true
     var events: [[String: Any]] = []
     init() { player.onChange = { [unowned self] in self.configureAudioSession() } }
@@ -114,9 +131,14 @@ func check(_ name: String, _ condition: Bool) {
     else { failures += 1; print("FAIL: \(name)") }
 }
 func fresh() -> Module {
-    AVAudioSession.shared.calls = []
-    AVAudioSession.shared.rejectCategory = false
-    AVAudioSession.shared.mixing = false
+    let session = AVAudioSession.shared
+    session.calls = []
+    session.rejectCategory = false
+    session.rejectNonMixableCategory = false
+    session.mixing = false
+    session.category = .soloAmbient
+    session.categoryOptions = AVAudioSession.CategoryOptions(rawValue: 0)
+    session.secondaryAudioShouldBeSilencedHint = false
     return Module()
 }
 let resolve: RCTPromiseResolveBlock = { _ in }
@@ -173,8 +195,8 @@ check("a refused fallback restores the configured category and stays off",
       AVAudioSession.shared.calls == ["category", "refused", "mixable-category", "refused", "category"] && !m.usesBackgroundMixFallback)
 m = background(fresh()); m.player.playWhenReady = true; m.usesBackgroundMixFallback = true; AVAudioSession.shared.calls = []
 m.setPlayWhenReady(playWhenReady: true, resolve: resolve, reject: reject)
-check("in the background the fallback keeps mixing instead of asking again",
-      AVAudioSession.shared.calls == ["mixable-category", "activate"] && m.usesBackgroundMixFallback)
+check("in the background the fallback keeps mixing with no new category change",
+      AVAudioSession.shared.calls == ["activate"] && m.usesBackgroundMixFallback)
 m = background(fresh()); m.player.playWhenReady = true; m.usesBackgroundMixFallback = true; AVAudioSession.shared.calls = []
 m.audioSessionController.refuseNonMixable = false
 m.handleApplicationDidBecomeActive()
@@ -186,6 +208,48 @@ check("becoming active without the fallback touches nothing", AVAudioSession.sha
 m = background(fresh()); m.usesBackgroundMixFallback = true; m.player.currentItem = nil
 m.play(resolve: resolve, reject: reject)
 check("an empty queue ends the fallback", AVAudioSession.shared.calls == ["deactivate"] && !m.usesBackgroundMixFallback)
+m = background(fresh()); AVAudioSession.shared.rejectNonMixableCategory = true
+m.play(resolve: resolve, reject: reject)
+check("a category change iOS refuses in the background still starts on a mixable session",
+      AVAudioSession.shared.calls == ["category", "mixable-category", "activate"] && m.usesBackgroundMixFallback && m.player.playCalls == 2)
+m = background(fresh()); AVAudioSession.shared.rejectCategory = true
+m.play(resolve: resolve, reject: reject)
+check("with every category change refused and nothing prepared, nothing old is activated",
+      AVAudioSession.shared.calls == ["category", "mixable-category"] && !m.usesBackgroundMixFallback)
+m = fresh(); AVAudioSession.shared.rejectCategory = true; m.player.playWhenReady = true
+check("in the foreground a refused category still never activates", AVAudioSession.shared.calls == ["category"])
+m = fresh(); AVAudioSession.shared.secondaryAudioShouldBeSilencedHint = true
+m.handleApplicationWillResignActive()
+check("leaving the foreground during other primary audio prepares the mixable category",
+      AVAudioSession.shared.calls == ["mixable-category"] && m.preparedBackgroundMix && !m.applicationIsActive)
+AVAudioSession.shared.calls = []; AVAudioSession.shared.rejectCategory = true
+m.audioSessionController.refuseNonMixable = true
+m.play(resolve: resolve, reject: reject)
+check("a prepared session starts in the background with no category change",
+      AVAudioSession.shared.calls == ["activate"] && m.usesBackgroundMixFallback && !m.preparedBackgroundMix && m.player.playCalls == 2)
+AVAudioSession.shared.calls = []; AVAudioSession.shared.rejectCategory = false
+m.audioSessionController.refuseNonMixable = false
+m.handleApplicationDidBecomeActive()
+check("the start from a prepared session takes the configured session back in the foreground",
+      AVAudioSession.shared.calls == ["category", "activate"] && !m.usesBackgroundMixFallback)
+m = fresh(); AVAudioSession.shared.secondaryAudioShouldBeSilencedHint = true
+m.handleApplicationWillResignActive(); AVAudioSession.shared.calls = []
+m.handleApplicationDidBecomeActive()
+check("an unused prepared session gets its configured category back",
+      AVAudioSession.shared.calls == ["category"] && !m.preparedBackgroundMix)
+m = fresh(); AVAudioSession.shared.secondaryAudioShouldBeSilencedHint = true
+m.player.playWhenReady = true; AVAudioSession.shared.calls = []
+m.handleApplicationWillResignActive()
+check("a player that wants audio is never made mixable when the app leaves",
+      AVAudioSession.shared.calls.isEmpty && !m.preparedBackgroundMix)
+m = fresh(); m.handleApplicationWillResignActive()
+check("without other primary audio nothing is prepared", AVAudioSession.shared.calls.isEmpty && !m.preparedBackgroundMix)
+m = fresh(); AVAudioSession.shared.secondaryAudioShouldBeSilencedHint = true
+m.handleApplicationWillResignActive(); AVAudioSession.shared.calls = []
+m.audioSessionController.isOtherAudioPlaying = true
+m.play(resolve: resolve, reject: reject)
+check("a prepared session still never plays over other audio",
+      AVAudioSession.shared.calls.isEmpty && !m.usesBackgroundMixFallback)
 print("\(cases - failures)/\(cases) checks passed")
 exit(failures == 0 ? 0 : 1)
 '''.replace('__METHODS__', '\n'.join(methods))

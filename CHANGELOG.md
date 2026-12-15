@@ -8,6 +8,13 @@
   with the app in the background loaded and stayed silent at 0:00 until the app was opened. The fallback applies only
   while the app is not active and no other audio (a call, another app) is playing; the player takes the configured
   session back, and with it Now Playing, as soon as the app is active again.
+* **ios:** after a song played by a web page of the app, iOS can refuse in the background even the category change
+  (`setCategory` fails with -12981 "Invalid parameter", reported as -50), so the start stopped before any activation
+  and the fallback above was never reached. A refused category change in the background now goes to the mixable
+  session too. When the app leaves the foreground while someone else's non-mixable audio plays (such as that page) and
+  the player wants none, the idle session gets the mixable category right away, while iOS still accepts the change.
+  The category is no longer set again in the background when it is already in place. Each refused call is logged
+  with its name and error code.
 
 ## 4.1.103
 

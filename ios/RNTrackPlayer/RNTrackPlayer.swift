@@ -65,6 +65,9 @@ public class RNTrackPlayer: NSObject, AudioSessionControllerDelegate {
     // True while the player runs on the mixable session it fell back to in the
     // background (see startOnMixableSessionInBackground).
     private var usesBackgroundMixFallback = false
+    // True while the idle session holds the mixable category it was given when
+    // the app went to the background (see prepareMixableSessionForBackground).
+    private var preparedBackgroundMix = false
     // Kept from UIApplication notifications on the main thread. It starts true
     // so nothing falls back before the first reading.
     private var applicationIsActive = true
@@ -476,35 +479,54 @@ public class RNTrackPlayer: NSObject, AudioSessionControllerDelegate {
         // activate the audio session when there is an item to be played
         // and the player has been configured to start when it is ready loading:
         if (player.playWhenReady) {
-            // Stay on the mixable fallback while the app is still in the
-            // background: the configured session would be refused the same way.
-            let keepMixing = usesBackgroundMixFallback && !applicationIsActive
+            // In the background, stay on (or take) the mixable session: the
+            // configured one would be refused (see startOnMixableSessionInBackground).
+            if !applicationIsActive && (usesBackgroundMixFallback || preparedBackgroundMix) {
+                startOnMixableSessionInBackground()
+                return
+            }
             do {
                 // Restore the music category before activation. A call or another
                 // audio owner may have left the process on a communication route.
-                try setMusicCategory(mixing: keepMixing)
+                try setMusicCategory(mixing: false)
             } catch {
+                logAudioSessionFailure("setCategory", error)
                 // Do not activate an old category if restoring the music route failed.
-                print("[RNTrackPlayer] Failed to restore the audio session: \(error)")
+                // In the background iOS can refuse the change itself after a web page
+                // of the app played (-12981 "Invalid parameter", seen here as -50):
+                // try the mixable session there instead of staying silent.
+                if !applicationIsActive { startOnMixableSessionInBackground() }
                 return
             }
             do {
                 try audioSessionController.activateSession()
-                usesBackgroundMixFallback = keepMixing
+                usesBackgroundMixFallback = false
             } catch {
-                print("[RNTrackPlayer] Failed to restore the audio session: \(error)")
-                if !keepMixing { startOnMixableSessionInBackground() }
+                logAudioSessionFailure("setActive", error)
+                if !applicationIsActive { startOnMixableSessionInBackground() }
             }
         }
     }
 
     private func setMusicCategory(mixing: Bool) throws {
         let options = mixing ? sessionCategoryOptions.union(.mixWithOthers) : sessionCategoryOptions
-        if #available(iOS 11.0, *) {
-            try AVAudioSession.sharedInstance().setCategory(sessionCategory, mode: sessionCategoryMode, policy: sessionCategoryPolicy, options: options)
-        } else {
-            try AVAudioSession.sharedInstance().setCategory(sessionCategory, mode: sessionCategoryMode, options: options)
+        let session = AVAudioSession.sharedInstance()
+        // In the background iOS can refuse a category change even when nothing
+        // would change, so keep a category that is already in place there.
+        if !applicationIsActive && session.category == sessionCategory
+            && session.mode == sessionCategoryMode && session.categoryOptions == options {
+            return
         }
+        if #available(iOS 11.0, *) {
+            try session.setCategory(sessionCategory, mode: sessionCategoryMode, policy: sessionCategoryPolicy, options: options)
+        } else {
+            try session.setCategory(sessionCategory, mode: sessionCategoryMode, options: options)
+        }
+    }
+
+    private func logAudioSessionFailure(_ call: String, _ error: Error) {
+        let state = applicationIsActive ? "active" : "in the background"
+        print("[RNTrackPlayer] \(call) failed with code \((error as NSError).code) while the app is \(state): \(error)")
     }
 
     // iOS refuses to make a non-mixable session active while the app is in the
@@ -515,32 +537,76 @@ public class RNTrackPlayer: NSObject, AudioSessionControllerDelegate {
     // mixable session is not held to that rule: start on one, and take the
     // configured session back once the app is active again.
     private func startOnMixableSessionInBackground() {
+        guard !applicationIsActive else { return }
         // Never over someone else's audio, such as a call or another app.
-        guard !applicationIsActive, !audioSessionController.isOtherAudioPlaying else { return }
-        do {
-            try setMusicCategory(mixing: true)
-            try audioSessionController.activateSession()
-        } catch {
-            print("[RNTrackPlayer] Mixable audio session refused in the background: \(error)")
-            try? setMusicCategory(mixing: false)
+        if audioSessionController.isOtherAudioPlaying {
+            print("[RNTrackPlayer] No mixable start in the background: other audio is playing")
             return
         }
+        do {
+            try setMusicCategory(mixing: true)
+        } catch {
+            logAudioSessionFailure("setCategory mixable", error)
+            preparedBackgroundMix = false
+            return
+        }
+        do {
+            try audioSessionController.activateSession()
+        } catch {
+            logAudioSessionFailure("setActive mixable", error)
+            try? setMusicCategory(mixing: false)
+            preparedBackgroundMix = false
+            return
+        }
+        let alreadyMixing = usesBackgroundMixFallback
         usesBackgroundMixFallback = true
+        preparedBackgroundMix = false
+        guard !alreadyMixing else { return }
         print("[RNTrackPlayer] Playing on a mixable audio session until the app is active")
         // The player may have dropped its rate when its start was refused. The
         // play intent is already true, so this asks again without a new event.
         player.play()
     }
 
+    // After a song played by a web page of the app, iOS can refuse even the
+    // category change the mixable start needs once the app is in the
+    // background. When the app leaves the foreground while someone else's
+    // non-mixable audio plays (such as that page) and this player wants none,
+    // give the idle session the mixable category now, while iOS accepts it.
+    private func prepareMixableSessionForBackground() {
+        let otherPrimaryAudio = AVAudioSession.sharedInstance().secondaryAudioShouldBeSilencedHint
+        let playerWantsAudio = player.currentItem != nil && player.playWhenReady
+        print("[RNTrackPlayer] Leaving the foreground: other primary audio \(otherPrimaryAudio), other audio \(audioSessionController.isOtherAudioPlaying), player wants audio \(playerWantsAudio)")
+        guard otherPrimaryAudio, !playerWantsAudio, !usesBackgroundMixFallback, !preparedBackgroundMix else { return }
+        do {
+            try setMusicCategory(mixing: true)
+            preparedBackgroundMix = true
+            print("[RNTrackPlayer] Prepared a mixable audio session for a start in the background")
+        } catch {
+            logAudioSessionFailure("setCategory mixable (prepare)", error)
+        }
+    }
+
     @objc private func handleApplicationDidBecomeActive() {
         applicationIsActive = true
         // Take the configured session back, so the player is the Now Playing
         // app again with its lock screen and Control Center controls.
-        if usesBackgroundMixFallback { configureAudioSession() }
+        if usesBackgroundMixFallback && player.currentItem != nil && player.playWhenReady {
+            configureAudioSession()
+        } else if usesBackgroundMixFallback || preparedBackgroundMix {
+            usesBackgroundMixFallback = false
+            preparedBackgroundMix = false
+            do {
+                try setMusicCategory(mixing: false)
+            } catch {
+                logAudioSessionFailure("setCategory (restore)", error)
+            }
+        }
     }
 
     @objc private func handleApplicationWillResignActive() {
         applicationIsActive = false
+        prepareMixableSessionForBackground()
     }
 
     private func playWithAudioSession() {
