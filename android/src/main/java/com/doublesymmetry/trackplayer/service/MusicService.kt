@@ -802,6 +802,7 @@ class MusicService : HeadlessJsMediaService() {
     // this window is tagged with `autoResume: true` so JS can ignore it if the user had paused.
     private var routeChangeWindowEndAtMs: Long = 0L
     private val routeChangeWindowMs: Long = 2_000L
+    private var audioDeviceRegistration: Job? = null
     private var audioDeviceCallback: AudioDeviceCallback? = null
 
     private val isInRouteChangeWindow: Boolean
@@ -818,6 +819,7 @@ class MusicService : HeadlessJsMediaService() {
             private var receivedInitialDevices = false
 
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                if (audioDeviceCallback !== this) return
                 // Registration reports devices that were already connected.
                 if (!receivedInitialDevices) {
                     receivedInitialDevices = true
@@ -829,14 +831,19 @@ class MusicService : HeadlessJsMediaService() {
                 }
             }
         }
-        am.registerAudioDeviceCallback(cb, Handler(Looper.getMainLooper()))
+        val handler = Handler(Looper.getMainLooper())
         audioDeviceCallback = cb
+        audioDeviceRegistration = scope.watchAudioDevices(
+            register = { am.registerAudioDeviceCallback(cb, handler) },
+            unregister = { am.unregisterAudioDeviceCallback(cb) },
+            onFailure = { Timber.tag("APM").w(it, "Audio route monitoring unavailable") }
+        )
     }
 
     private fun unregisterAudioDeviceCallback() {
-        val cb = audioDeviceCallback ?: return
-        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        am?.unregisterAudioDeviceCallback(cb)
+        // Ignore queued main-thread callbacks immediately, without waiting on Binder.
+        audioDeviceRegistration?.cancel()
+        audioDeviceRegistration = null
         audioDeviceCallback = null
     }
 
