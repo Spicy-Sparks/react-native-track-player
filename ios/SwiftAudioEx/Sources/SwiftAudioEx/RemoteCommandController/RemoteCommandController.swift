@@ -14,7 +14,8 @@ public protocol RemoteCommandable {
 
 public class RemoteCommandController {
         
-    private let center: MPRemoteCommandCenter
+    private let defaultCenter: MPRemoteCommandCenter
+    private var center: MPRemoteCommandCenter
     
     weak var audioPlayer: AudioPlayer?
     
@@ -27,7 +28,16 @@ public class RemoteCommandController {
      - parameter remoteCommandCenter: The MPRemoteCommandCenter used. Default is `MPRemoteCommandCenter.shared()`
      */
     public init(remoteCommandCenter: MPRemoteCommandCenter = MPRemoteCommandCenter.shared()) {
+        defaultCenter = remoteCommandCenter
         center = remoteCommandCenter
+    }
+
+    func useSessionCommandCenter(_ sessionCenter: MPRemoteCommandCenter?) {
+        let next = sessionCenter ?? defaultCenter
+        guard next !== center else { return }
+        disable(commands: enabledCommands)
+        center = next
+        enabledCommands.forEach { self.enable(command: $0) }
     }
     
     internal func enable(commands: [RemoteCommand]) {
@@ -46,7 +56,9 @@ public class RemoteCommandController {
     
     private func enableCommand<Command: RemoteCommandProtocol>(_ command: Command) {
         center[keyPath: command.commandKeyPath].isEnabled = true
-        center[keyPath: command.commandKeyPath].removeTarget(commandTargetPointers[command.id])
+        if let target = commandTargetPointers[command.id] {
+            center[keyPath: command.commandKeyPath].removeTarget(target)
+        }
         commandTargetPointers[command.id] = center[keyPath: command.commandKeyPath].addTarget(handler: self[keyPath: command.handlerKeyPath])
     }
     
