@@ -14,30 +14,39 @@ class RNTrackPlayerVideoView: UIView {
 
     // Views on screen. While none is, the player holds HLS video to the 240p
     // rung (AudioPlayer.videoOnScreen). On screen means in a window with the app
-    // in the foreground: the apps unmount this view in audio mode. One kept
+    // active: the apps unmount this view in audio mode. One kept
     // mounted but hidden (opacity 0, a hidden ancestor) would count as shown and
     // keep the hold lifted.
     private static var shown = Set<ObjectIdentifier>()
     static var anyShown: Bool { !shown.isEmpty }
 
-    private var inBackground = UIApplication.shared.applicationState == .background
+    private var active = UIApplication.shared.applicationState == .active
     private var resizeMode: String = "contain" {
         didSet { updateResizeMode() }
     }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        configure()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configure()
+    }
+
+    private func configure() {
         backgroundColor = .black
-        // From creation, not from the first attach: a view that never got the
-        // player still has to know when the app goes to the background.
-        NotificationCenter.default.addObserver(self,
-                                               selector: #selector(appDidEnterBackground),
-                                               name: UIApplication.didEnterBackgroundNotification,
-                                               object: nil)
-        NotificationCenter.default.addObserver(self,
-                                               selector: #selector(appWillEnterForeground),
-                                               name: UIApplication.willEnterForegroundNotification,
-                                               object: nil)
+        updateResizeMode()
+        // Observe once, even when the first player arrives after the view.
+        let center = NotificationCenter.default
+        for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
+            center.addObserver(self, selector: #selector(deactivate), name: name, object: nil)
+        }
+        center.addObserver(self, selector: #selector(activate),
+                           name: UIApplication.didBecomeActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(onPlayerRecreated),
+                           name: .RNTPPlayerRecreated, object: nil)
     }
 
     deinit {
@@ -46,25 +55,19 @@ class RNTrackPlayerVideoView: UIView {
         }
     }
 
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-    }
-
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        attachPlayerIfNeeded()
-        updateShown()
+        updateSurface()
     }
 
-    // On screen means in a window while the app is not in the background:
-    // Home and the lock screen leave the view in its window, and a video nobody
-    // sees must not keep streaming at full quality behind the music.
-    private func updateShown() {
-        let onScreen = window != nil && !inBackground
+    // A crossfade can replace the player while the phone is locked. Waking
+    // the lock screen alone must not reconnect the video output.
+    private func updateSurface() {
+        let onScreen = window != nil && active
+        let target = onScreen ? RNTrackPlayer.sharedAVPlayer : nil
+        if playerLayer.player !== target {
+            playerLayer.player = target
+        }
         let id = ObjectIdentifier(self)
         if onScreen == RNTrackPlayerVideoView.shown.contains(id) { return }
         if onScreen {
@@ -75,36 +78,22 @@ class RNTrackPlayerVideoView: UIView {
         NotificationCenter.default.post(name: .RNTPVideoOnScreenChanged, object: nil)
     }
 
-    private func attachPlayerIfNeeded() {
-        guard playerLayer.player == nil else { return }
-        guard let avPlayer = RNTrackPlayer.sharedAVPlayer else { return }
-        playerLayer.player = avPlayer
-        updateResizeMode()
-
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(onPlayerRecreated),
-            name: .RNTPPlayerRecreated,
-            object: nil
-        )
-    }
-
     @objc private func onPlayerRecreated() {
-        playerLayer.player = RNTrackPlayer.sharedAVPlayer
-    }
-
-    @objc private func appDidEnterBackground() {
-        inBackground = true
-        playerLayer.player = nil
-        updateShown()
-    }
-
-    @objc private func appWillEnterForeground() {
-        inBackground = false
-        if window != nil {
-            playerLayer.player = RNTrackPlayer.sharedAVPlayer
+        if Thread.isMainThread {
+            updateSurface()
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.updateSurface() }
         }
-        updateShown()
+    }
+
+    @objc private func deactivate() {
+        active = false
+        updateSurface()
+    }
+
+    @objc private func activate() {
+        active = true
+        updateSurface()
     }
 
     private func updateResizeMode() {
