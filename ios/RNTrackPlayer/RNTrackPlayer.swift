@@ -10,6 +10,10 @@ import Foundation
 import MediaPlayer
 import MediaAccessibility
 import React
+#if os(iOS)
+import CarPlay
+import os
+#endif
 
 @objc public protocol RNTPDelegate {
     func sendEvent(name: String, body: Any)
@@ -36,6 +40,14 @@ public class RNTrackPlayer: NSObject, AudioSessionControllerDelegate {
     private var hasInitialized = false
     private var crossfadeWarmedUp = false
     private let player = QueuedAudioPlayer()
+#if os(iOS)
+    private let usesCarPlayNowPlayingSession = Bundle.main.object(
+        forInfoDictionaryKey: "RNTPUseCarPlayNowPlayingSession"
+    ) as? Bool == true
+    private var carPlaySessionStorage: AnyObject?
+    private var requestingCarPlaySession = false
+    private let carPlaySessionLog = Logger(subsystem: "react-native-track-player", category: "CarPlayNowPlaying")
+#endif
     private let audioSessionController = AudioSessionController.shared
     // Two EQ taps — one per crossfade wrapper. They hold independent filter/limiter state but
     // are kept in sync via `forEachEqualizerTap` so user-visible settings stay identical across
@@ -98,6 +110,18 @@ public class RNTrackPlayer: NSObject, AudioSessionControllerDelegate {
                 object: nil
             )
         }
+#if os(iOS)
+        if usesCarPlayNowPlayingSession {
+            NotificationCenter.default.addObserver(self, selector: #selector(carPlaySceneActivated(_:)),
+                name: UIScene.didActivateNotification, object: nil)
+            NotificationCenter.default.addObserver(self, selector: #selector(carPlaySceneDisconnected(_:)),
+                name: UIScene.didDisconnectNotification, object: nil)
+            // A failed item rebuilds its wrapper's AVPlayer: the session must
+            // follow, or CarPlay keeps showing a player that no longer plays.
+            NotificationCenter.default.addObserver(self, selector: #selector(carPlayPlayersChanged(_:)),
+                name: .RNTPPlayerRecreated, object: nil)
+        }
+#endif
         player.playWhenReady = false;
         player.event.receiveChapterMetadata.addListener(self, handleAudioPlayerChapterMetadataReceived)
         player.event.receiveTimedMetadata.addListener(self, handleAudioPlayerTimedMetadataReceived)
@@ -1039,9 +1063,108 @@ public class RNTrackPlayer: NSObject, AudioSessionControllerDelegate {
         return body
     }
 
+#if os(iOS)
+    @objc private func carPlaySceneActivated(_ notification: Notification) {
+        guard let scene = notification.object as? UIScene,
+              scene.session.role == .carTemplateApplication else { return }
+        updateCarPlayNowPlayingSession()
+    }
+
+    @objc private func carPlaySceneDisconnected(_ notification: Notification) {
+        guard let scene = notification.object as? UIScene,
+              scene.session.role == .carTemplateApplication else { return }
+        releaseCarPlayNowPlayingSession()
+    }
+
+    @objc private func carPlayPlayersChanged(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in self?.syncCarPlayNowPlayingSessionPlayers() }
+    }
+
+    /// Keeps the session on the AVPlayers the wrappers hold now. A staged or
+    /// crossfade swap only trades the roles of the same two players (no change);
+    /// a recreated AVPlayer replaces one of them.
+    private func syncCarPlayNowPlayingSessionPlayers() {
+        guard #available(iOS 16.0, *),
+              let binding = carPlaySessionStorage as? CarPlayNowPlayingSession else { return }
+        let current = player.players().compactMap { ($0 as? AVPlayerWrapper)?.player }
+        let session = binding.session
+        for stale in session.players where !current.contains(where: { $0 === stale }) {
+            session.removePlayer(stale)
+        }
+        for fresh in current where !session.players.contains(where: { $0 === fresh }) {
+            session.addPlayer(fresh)
+        }
+    }
+
+    private func updateCarPlayNowPlayingSession() {
+        guard #available(iOS 16.0, *),
+              player.playerState == .playing, player.currentItem != nil,
+              UIApplication.shared.connectedScenes.contains(where: { $0.session.role == .carTemplateApplication }),
+              let info = player.nowPlayingInfoController as? NowPlayingInfoController else { return }
+        if let binding = carPlaySessionStorage as? CarPlayNowPlayingSession {
+            requestCarPlayNowPlayingSession(binding.session)
+            return
+        }
+        let players = player.players().compactMap { ($0 as? AVPlayerWrapper)?.player }
+        guard !players.isEmpty else { return }
+
+        // A paused WebKit session can remain visible in CarPlay even after
+        // AVPlayer takes over. Ask MediaPlayer to select the audible session.
+        let binding = CarPlayNowPlayingSession(players: players, owner: self)
+        carPlaySessionStorage = binding
+        let session = binding.session
+        info.setSessionInfoCenter(session.nowPlayingInfoCenter) { [weak self, weak binding] in
+            guard let self = self, let binding = binding,
+                  self.carPlaySessionStorage === binding else { return }
+            binding.session.delegate = binding
+            self.refreshCarPlayNowPlayingSession(binding.session)
+            self.requestCarPlayNowPlayingSession(binding.session)
+        }
+    }
+
+    @available(iOS 16.0, *)
+    fileprivate func requestCarPlayNowPlayingSession(_ session: MPNowPlayingSession) {
+        guard (carPlaySessionStorage as? CarPlayNowPlayingSession)?.session === session, !requestingCarPlaySession,
+              session.delegate != nil, player.playerState == .playing,
+              session.canBecomeActive, !session.isActive else { return }
+        requestingCarPlaySession = true
+        session.becomeActiveIfPossible { [weak self, weak session] active in
+            DispatchQueue.main.async {
+                guard let self = self, let session = session,
+                      (self.carPlaySessionStorage as? CarPlayNowPlayingSession)?.session === session else { return }
+                self.requestingCarPlaySession = false
+                self.carPlaySessionLog.info("Native Now Playing activation: \(active)")
+                self.refreshCarPlayNowPlayingSession(session)
+            }
+        }
+    }
+
+    @available(iOS 16.0, *)
+    fileprivate func refreshCarPlayNowPlayingSession(_ session: MPNowPlayingSession) {
+        guard (carPlaySessionStorage as? CarPlayNowPlayingSession)?.session === session else { return }
+        let isActive = session.isActive
+        let info = player.nowPlayingInfoController as? NowPlayingInfoController
+        info?.setSessionInfoCenter(session.nowPlayingInfoCenter, isActive: isActive)
+        player.remoteCommandController.useSessionCommandCenter(isActive ? session.remoteCommandCenter : nil)
+    }
+
+    private func releaseCarPlayNowPlayingSession() {
+        guard carPlaySessionStorage != nil else { return }
+        carPlaySessionStorage = nil
+        requestingCarPlaySession = false
+        player.remoteCommandController.useSessionCommandCenter(nil)
+        (player.nowPlayingInfoController as? NowPlayingInfoController)?.setSessionInfoCenter(nil)
+    }
+#endif
+
     // MARK: - QueuedAudioPlayer Event Handlers
 
     func handleAudioPlayerStateChange(state: AVPlayerWrapperState) {
+#if os(iOS)
+        if state == .playing && usesCarPlayNowPlayingSession {
+            DispatchQueue.main.async { [weak self] in self?.updateCarPlayNowPlayingSession() }
+        }
+#endif
         emit(event: EventType.PlaybackState, body: getPlaybackStateBodyKeyValues(state: state))
         if (state == .ended) {
             emit(event: EventType.PlaybackQueueEnded, body: [
@@ -1095,6 +1218,13 @@ public class RNTrackPlayer: NSObject, AudioSessionControllerDelegate {
         } else {
             DispatchQueue.main.async {
                 UIApplication.shared.endReceivingRemoteControlEvents();
+#if os(iOS)
+                // A page may own playback again. Ignore an empty-item callback
+                // overtaken by the next native track.
+                if self.player.currentItem == nil {
+                    self.releaseCarPlayNowPlayingSession()
+                }
+#endif
             }
         }
 
@@ -1434,3 +1564,26 @@ extension RNTrackPlayer {
         return EventType.allRawValues()
     }
 }
+
+#if os(iOS)
+@available(iOS 16.0, *)
+private final class CarPlayNowPlayingSession: NSObject, MPNowPlayingSessionDelegate {
+    let session: MPNowPlayingSession
+    weak var owner: RNTrackPlayer?
+
+    init(players: [AVPlayer], owner: RNTrackPlayer) {
+        session = MPNowPlayingSession(players: players)
+        session.automaticallyPublishesNowPlayingInfo = false
+        self.owner = owner
+        super.init()
+    }
+
+    func nowPlayingSessionDidChangeActive(_ session: MPNowPlayingSession) {
+        DispatchQueue.main.async { [weak owner] in owner?.refreshCarPlayNowPlayingSession(session) }
+    }
+
+    func nowPlayingSessionDidChangeCanBecomeActive(_ session: MPNowPlayingSession) {
+        DispatchQueue.main.async { [weak owner] in owner?.requestCarPlayNowPlayingSession(session) }
+    }
+}
+#endif

@@ -16,6 +16,8 @@ public class NowPlayingInfoController: NowPlayingInfoControllerProtocol {
 
     private(set) var infoCenter: NowPlayingInfoCenter
     private(set) var info: [String: Any] = [:]
+    private var sessionInfoCenter: MPNowPlayingInfoCenter?
+    private var sessionIsActive = false
     
     public required init() {
         infoCenter = MPNowPlayingInfoCenter.default()
@@ -58,15 +60,44 @@ public class NowPlayingInfoController: NowPlayingInfoControllerProtocol {
         }
     }
    
+    // A candidate session needs the current metadata before MediaPlayer can
+    // activate it. Keep publishing to the fallback until activation succeeds.
+    func setSessionInfoCenter(
+        _ center: MPNowPlayingInfoCenter?,
+        isActive: Bool = false,
+        completion: (() -> Void)? = nil
+    ) {
+        infoQueue.async(flags: .barrier) { [weak self] in
+            guard let self = self else { return }
+            let previous = self.sessionInfoCenter
+            self.sessionInfoCenter = center
+            self.sessionIsActive = center != nil && isActive
+            self.publish(self.info.isEmpty ? nil : self.info)
+            if previous !== center {
+                previous?.nowPlayingInfo = nil
+            }
+            if let completion = completion {
+                DispatchQueue.main.async(execute: completion)
+            }
+        }
+    }
+
+    private func publish(_ metadata: [String: Any]?) {
+        if !sessionIsActive {
+            infoCenter.nowPlayingInfo = metadata
+        }
+        sessionInfoCenter?.nowPlayingInfo = metadata
+    }
+
     private func update() {
-        infoCenter.nowPlayingInfo = info
+        publish(info)
     }
     
     public func clear() {
         infoQueue.async(flags: .barrier) { [weak self] in
             guard let self = self else { return }
             self.info = [:]
-            self.infoCenter.nowPlayingInfo = nil
+            self.publish(nil)
         }
     }
     
