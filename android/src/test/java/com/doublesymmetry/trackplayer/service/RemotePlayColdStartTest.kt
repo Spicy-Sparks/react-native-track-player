@@ -6,8 +6,11 @@ import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.os.Bundle
 import android.os.Looper
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.session.MediaLibraryService.MediaLibrarySession
+import androidx.media3.session.MediaSession as MediaSession3
 import com.doublesymmetry.trackplayer.TrackPlayerReactHostProvider
 import com.doublesymmetry.trackplayer.module.MusicEvents
 import com.doublesymmetry.trackplayer.utils.PendingRemoteRequest
@@ -24,7 +27,9 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -115,10 +120,53 @@ class RemotePlayColdStartTest {
     }
 
     @Test
-    fun aSongTheGoogleAppOnlyPreparesStartsNothing() {
+    fun aSongTheGoogleAppOnlyPreparesStartsNothingAndIsNotKept() {
         ask("onPrepareFromSearch", "Albachiara Vasco Rossi")
 
         assertEquals(0, app.starts)
+        assertNull("or it would play once the app is opened", PendingRemoteRequest.take())
+    }
+
+    @Test
+    fun aSongPreparedAfterTheOneToPlayDoesNotTakeItsPlace() {
+        ask("onPlayFromSearch", "La solitudine")
+        ask("onPrepareFromSearch", "Azzurro")
+
+        assertEquals(1, app.starts)
+        assertEquals("La solitudine", PendingRemoteRequest.take()!!.second.getString("query"))
+    }
+
+    @Test
+    fun aPauseInTheSameGroupStartsNothing() {
+        val google = controller(MediaSession3.ControllerInfo.LEGACY_CONTROLLER_VERSION)
+        callback.onSetMediaItems(session, google, mutableListOf(song("Azzurro")), C.INDEX_UNSET, C.TIME_UNSET)
+        session.player.prepare()
+        session.player.pause()
+        callback.onPlayerInteractionFinished(session, google, Player.Commands.Builder()
+            .addAll(Player.COMMAND_SET_MEDIA_ITEM, Player.COMMAND_PREPARE, Player.COMMAND_PLAY_PAUSE).build())
+
+        assertEquals(0, app.starts)
+        assertNull(PendingRemoteRequest.take())
+    }
+
+    @Test
+    fun aRequestCutShortLeavesNothingBehind() {
+        val google = controller(MediaSession3.ControllerInfo.LEGACY_CONTROLLER_VERSION)
+        callback.onSetMediaItems(session, google, mutableListOf(song("Azzurro")), C.INDEX_UNSET, C.TIME_UNSET)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        session.player.play()
+
+        assertTrue("the next play is the placeholder's own again", session.player.playWhenReady)
+        assertEquals(0, app.starts)
+        assertNull(PendingRemoteRequest.take())
+    }
+
+    @Test
+    fun aMedia3ControllerIsAnsweredAsBefore() {
+        callback.onSetMediaItems(session, controller(1), mutableListOf(song("Azzurro")), C.INDEX_UNSET, C.TIME_UNSET)
+
+        assertEquals("Azzurro", PendingRemoteRequest.take()!!.second.getString("query"))
     }
 
     @Test
@@ -170,15 +218,25 @@ class RemotePlayColdStartTest {
 
     /** What the system's session tells media3's, which keeps it to itself. */
     private fun ask(method: String, query: String) {
-        var impl: Any = session
-        for (name in listOf("impl", "sessionLegacyStub")) {
-            impl = generateSequence<Class<*>>(impl.javaClass) { it.superclass }
-                .firstNotNullOf { type -> type.declaredFields.firstOrNull { it.name == name } }
-                .apply { isAccessible = true }.get(impl)!!
-        }
-        impl.javaClass.getMethod(method, String::class.java, Bundle::class.java)
-            .apply { isAccessible = true }.invoke(impl, query, Bundle.EMPTY)
+        val stub = inside(inside(session, "impl"), "sessionLegacyStub")
+        stub.javaClass.getMethod(method, String::class.java, Bundle::class.java)
+            .apply { isAccessible = true }.invoke(stub, query, Bundle.EMPTY)
     }
+
+    private val callback get() = inside(inside(session, "impl"), "callback") as MediaLibrarySession.Callback
+
+    private fun inside(owner: Any, name: String): Any =
+        generateSequence<Class<*>>(owner.javaClass) { it.superclass }
+            .firstNotNullOf { type -> type.declaredFields.firstOrNull { it.name == name } }
+            .apply { isAccessible = true }.get(owner)!!
+
+    private fun controller(version: Int) = MediaSession3.ControllerInfo.createTestOnlyControllerInfo(
+        GOOGLE_APP, 1, GOOGLE_UID, version, 0, false, Bundle.EMPTY
+    )
+
+    private fun song(query: String) = MediaItem.Builder()
+        .setRequestMetadata(MediaItem.RequestMetadata.Builder().setSearchQuery(query).build())
+        .build()
 
     /** The feature flags ask native code, which a JVM test does not have: their own defaults instead. */
     private fun useJvmFeatureFlags() {

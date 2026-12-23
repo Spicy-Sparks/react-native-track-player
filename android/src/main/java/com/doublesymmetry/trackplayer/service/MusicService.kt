@@ -1873,14 +1873,33 @@ class MusicService : HeadlessJsMediaService() {
     private fun isPlayerSetUp(): Boolean = ::player.isInitialized
 
     /**
-     * The placeholder as the session drives it. It can stand still while media3 goes through a
-     * request that starts JS (see onSetMediaItems): prepared or played with nothing in it, it
-     * would tell whoever asked that playback has stopped.
+     * The placeholder as the session drives it, which can hold a song asked for before any JS
+     * (see onSetMediaItems). media3 answers such a request in one turn of the main thread:
+     * onSetMediaItems first, the same for "prepare" and "play", then this player. So only play()
+     * tells that the song is wanted, and nothing is held any more when the turn is over, whichever
+     * way it ended. Meanwhile the placeholder stands still: prepared or played with nothing in it,
+     * it would tell whoever asked that playback has stopped.
      */
     private class ColdPlayer(placeholder: Player) : ForwardingPlayer(placeholder) {
-        var standsStill = false
-        override fun prepare() { if (!standsStill) super.prepare() }
-        override fun play() { if (!standsStill) super.play() }
+        private var onPlay: (() -> Unit)? = null
+
+        fun hold(onPlay: () -> Unit) {
+            this.onPlay = onPlay
+            Handler(applicationLooper).postAtFrontOfQueue { this.onPlay = null }
+        }
+
+        override fun setMediaItems(mediaItems: List<MediaItem>, resetPosition: Boolean) {
+            if (onPlay == null) super.setMediaItems(mediaItems, resetPosition)
+        }
+
+        override fun prepare() {
+            if (onPlay == null) super.prepare()
+        }
+
+        override fun play() {
+            val held = onPlay
+            if (held == null) super.play() else held()
+        }
     }
 
     // The name comes from the caller, the uid from the system.
@@ -2548,25 +2567,35 @@ class MusicService : HeadlessJsMediaService() {
             }
             // Kept as well as emitted (PendingRemoteRequest): one that starts the
             // process comes before any JS can hear it.
-            if (mediaItems[0].requestMetadata.searchQuery == null) {
-                val request = Bundle().apply { putString("id", mediaItems[0].mediaId) }
-                emit(MusicEvents.BUTTON_PLAY_FROM_ID, PendingRemoteRequest.record(MusicEvents.BUTTON_PLAY_FROM_ID, request))
-            } else {
-                val request = Bundle().apply { putString("query", mediaItems[0].requestMetadata.searchQuery) }
-                emit(MusicEvents.BUTTON_PLAY_FROM_SEARCH, PendingRemoteRequest.record(MusicEvents.BUTTON_PLAY_FROM_SEARCH, request))
+            fun tellJs() {
+                if (mediaItems[0].requestMetadata.searchQuery == null) {
+                    val request = Bundle().apply { putString("id", mediaItems[0].mediaId) }
+                    emit(MusicEvents.BUTTON_PLAY_FROM_ID, PendingRemoteRequest.record(MusicEvents.BUTTON_PLAY_FROM_ID, request))
+                } else {
+                    val request = Bundle().apply { putString("query", mediaItems[0].requestMetadata.searchQuery) }
+                    emit(MusicEvents.BUTTON_PLAY_FROM_SEARCH, PendingRemoteRequest.record(MusicEvents.BUTTON_PLAY_FROM_SEARCH, request))
+                }
             }
             // Before any JS there is nobody to hear the request, and the Google app is not one
             // of the controllers onConnect starts JS for: it also connects just to browse. A
             // song asked of Gemini was kept for a JS that never came, and Gemini gave up after
-            // 10 s, every time, until the app was opened (124ckhdh402). "Prepare" comes here
-            // exactly as "play" does, so the request is accepted, with no media in it, and
-            // onPlayerInteractionFinished tells which one it was.
-            if (!isPlayerSetUp() && !commandStarted && !isLeanback && isGoogleApp(controller)) {
-                coldPlayer.standsStill = true
+            // 10 s, every time, until the app was opened (124ckhdh402). A "prepare" is neither
+            // kept nor starts anything. Only a platform controller's request (playFromSearch and
+            // the like) is answered in one turn, as ColdPlayer needs, and Gemini's is one.
+            if (!isPlayerSetUp() && !isLeanback && isGoogleApp(controller) &&
+                controller.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION) {
+                coldPlayer.hold {
+                    tellJs()
+                    // As onPlaybackResumption does. The promotion it arms is wanted here: Android
+                    // lets the service go foreground for 10 s from this request, and the song may
+                    // come later.
+                    if (!commandStarted) this@MusicService.onStartCommand(null, 0, 0)
+                }
                 return Futures.immediateFuture(
                     MediaSession.MediaItemsWithStartPosition(ImmutableList.of(), C.INDEX_UNSET, C.TIME_UNSET)
                 )
             }
+            tellJs()
             return super.onSetMediaItems(
                 mediaSession,
                 controller,
@@ -2574,18 +2603,6 @@ class MusicService : HeadlessJsMediaService() {
                 startIndex,
                 startPositionMs
             )
-        }
-
-        override fun onPlayerInteractionFinished(
-            session: MediaSession,
-            controllerInfo: MediaSession.ControllerInfo,
-            playerCommands: Player.Commands
-        ) {
-            if (!coldPlayer.standsStill) return
-            coldPlayer.standsStill = false
-            // As onPlaybackResumption does. The promotion it arms is wanted here: Android lets
-            // the service go foreground for 10 s from this request, and the song may come later.
-            if (playerCommands.contains(Player.COMMAND_PLAY_PAUSE)) this@MusicService.onStartCommand(null, 0, 0)
         }
 
         override fun onMediaButtonEvent(
