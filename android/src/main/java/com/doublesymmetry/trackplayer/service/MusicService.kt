@@ -2533,6 +2533,12 @@ class MusicService : HeadlessJsMediaService() {
                 val request = Bundle().apply { putString("query", mediaItems[0].requestMetadata.searchQuery) }
                 emit(MusicEvents.BUTTON_PLAY_FROM_SEARCH, PendingRemoteRequest.record(MusicEvents.BUTTON_PLAY_FROM_SEARCH, request))
             }
+            // With the player not set up there is no JS to hear the request, and whoever
+            // made it may not have started any: onConnect does so for the controllers it
+            // names, and Gemini and the Assistant ask from the Google app, which is none
+            // of them. The request was kept for a JS that never came, and Gemini gave up
+            // after 10 s, every time, until Lyra was opened (124ckhdh402).
+            if (!isPlayerSetUp()) this@MusicService.onStartCommand(null, 0, 0)
             return super.onSetMediaItems(
                 mediaSession,
                 controller,
