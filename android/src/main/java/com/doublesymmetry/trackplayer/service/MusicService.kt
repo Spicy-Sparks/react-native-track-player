@@ -32,6 +32,7 @@ import androidx.media3.session.DefaultMediaNotificationProvider
 import com.doublesymmetry.trackplayer.R
 import androidx.media.utils.MediaConstants
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.CacheBitmapLoader
@@ -140,6 +141,9 @@ class MusicService : HeadlessJsMediaService() {
         // undismissable notification for a player that is not playing.
         private const val PLACEHOLDER_MAX_AGE_MS = 10_000L
 
+        // Gemini and the Google Assistant ask from here, in the car and on the phone.
+        private const val GOOGLE_APP = "com.google.android.googlequicksearchbox"
+
         const val STATE_KEY = "state"
         const val ERROR_KEY  = "error"
         const val EVENT_KEY = "event"
@@ -227,6 +231,7 @@ class MusicService : HeadlessJsMediaService() {
     private val scope = MainScope()
     private lateinit var fakePlayer: ExoPlayer
     private var fakePlayerReleased = false
+    private lateinit var coldPlayer: ColdPlayer
     private lateinit var mediaSession: MediaLibrarySession
     private var progressUpdateJob: Job? = null
     var mediaTree: Map<String, List<MediaItem>> = HashMap()
@@ -485,7 +490,8 @@ class MusicService : HeadlessJsMediaService() {
             fakePlayer = ExoPlayer.Builder(this, placeholderRenderers)
                 .setPlaybackLooperProvider(placeholderLooperProvider)
                 .build()
-            mediaSession = buildMediaSession(fakePlayer)
+            coldPlayer = ColdPlayer(fakePlayer)
+            mediaSession = buildMediaSession(coldPlayer)
             registerAudioDeviceCallback()
             super.onCreate()
             // Same provider media3 would have built for itself (see
@@ -1866,6 +1872,22 @@ class MusicService : HeadlessJsMediaService() {
 
     private fun isPlayerSetUp(): Boolean = ::player.isInitialized
 
+    /**
+     * The placeholder as the session drives it. It can stand still while media3 goes through a
+     * request that starts JS (see onSetMediaItems): prepared or played with nothing in it, it
+     * would tell whoever asked that playback has stopped.
+     */
+    private class ColdPlayer(placeholder: Player) : ForwardingPlayer(placeholder) {
+        var standsStill = false
+        override fun prepare() { if (!standsStill) super.prepare() }
+        override fun play() { if (!standsStill) super.play() }
+    }
+
+    // The name comes from the caller, the uid from the system.
+    private fun isGoogleApp(controller: MediaSession.ControllerInfo): Boolean =
+        controller.packageName == GOOGLE_APP &&
+            packageManager.getPackagesForUid(controller.uid)?.contains(GOOGLE_APP) == true
+
     // onCreate builds a placeholder ExoPlayer for the MediaSession, and only setupPlayer() used to
     // release it. A service created and destroyed without ever being set up — a controller or
     // media-button bind in the background, which is most starts on Android TV — leaked it, and each
@@ -1949,7 +1971,7 @@ class MusicService : HeadlessJsMediaService() {
         // controller to ask is what triggers the next attempt.
         val now = SystemClock.elapsedRealtime()
         if (sessionRebuildFailures > 0 && now - lastSessionRebuildFailureAt < SESSION_REBUILD_BACKOFF_MS) return
-        val forPlayer: Player = if (::player.isInitialized) player.player else fakePlayer
+        val forPlayer: Player = if (::player.isInitialized) player.player else coldPlayer
         try {
             mediaSession = buildMediaSession(forPlayer)
         } catch (e: Exception) {
@@ -2533,12 +2555,18 @@ class MusicService : HeadlessJsMediaService() {
                 val request = Bundle().apply { putString("query", mediaItems[0].requestMetadata.searchQuery) }
                 emit(MusicEvents.BUTTON_PLAY_FROM_SEARCH, PendingRemoteRequest.record(MusicEvents.BUTTON_PLAY_FROM_SEARCH, request))
             }
-            // With the player not set up there is no JS to hear the request, and whoever
-            // made it may not have started any: onConnect does so for the controllers it
-            // names, and Gemini and the Assistant ask from the Google app, which is none
-            // of them. The request was kept for a JS that never came, and Gemini gave up
-            // after 10 s, every time, until Lyra was opened (124ckhdh402).
-            if (!isPlayerSetUp()) this@MusicService.onStartCommand(null, 0, 0)
+            // Before any JS there is nobody to hear the request, and the Google app is not one
+            // of the controllers onConnect starts JS for: it also connects just to browse. A
+            // song asked of Gemini was kept for a JS that never came, and Gemini gave up after
+            // 10 s, every time, until the app was opened (124ckhdh402). "Prepare" comes here
+            // exactly as "play" does, so the request is accepted, with no media in it, and
+            // onPlayerInteractionFinished tells which one it was.
+            if (!isPlayerSetUp() && !commandStarted && !isLeanback && isGoogleApp(controller)) {
+                coldPlayer.standsStill = true
+                return Futures.immediateFuture(
+                    MediaSession.MediaItemsWithStartPosition(ImmutableList.of(), C.INDEX_UNSET, C.TIME_UNSET)
+                )
+            }
             return super.onSetMediaItems(
                 mediaSession,
                 controller,
@@ -2546,6 +2574,18 @@ class MusicService : HeadlessJsMediaService() {
                 startIndex,
                 startPositionMs
             )
+        }
+
+        override fun onPlayerInteractionFinished(
+            session: MediaSession,
+            controllerInfo: MediaSession.ControllerInfo,
+            playerCommands: Player.Commands
+        ) {
+            if (!coldPlayer.standsStill) return
+            coldPlayer.standsStill = false
+            // As onPlaybackResumption does. The promotion it arms is wanted here: Android lets
+            // the service go foreground for 10 s from this request, and the song may come later.
+            if (playerCommands.contains(Player.COMMAND_PLAY_PAUSE)) this@MusicService.onStartCommand(null, 0, 0)
         }
 
         override fun onMediaButtonEvent(

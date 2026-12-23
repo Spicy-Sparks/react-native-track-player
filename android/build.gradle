@@ -61,6 +61,11 @@ android {
             java.srcDirs += ["build/generated/source/codegen"]
         }
     }
+
+    // The service's own strings, for the JVM tests that run it (RemotePlayColdStartTest).
+    testOptions {
+        unitTests.includeAndroidResources = true
+    }
 }
 
 repositories {
