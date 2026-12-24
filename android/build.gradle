@@ -123,4 +123,7 @@ dependencies {
     testImplementation 'junit:junit:4.13.2'
     // The media service itself, on the JVM (RemotePlayColdStartTest).
     testImplementation 'org.robolectric:robolectric:4.18.1'
+    // A real ExoPlayer with stand-in renderers (ShownVideoTrackSelectionTest).
+    testImplementation 'androidx.media3:media3-test-utils:1.8.0'
+    testImplementation 'androidx.media3:media3-test-utils-robolectric:1.8.0'
 }

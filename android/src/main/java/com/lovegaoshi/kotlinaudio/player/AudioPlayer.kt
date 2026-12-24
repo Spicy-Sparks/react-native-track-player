@@ -23,6 +23,7 @@ import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import com.lovegaoshi.kotlinaudio.event.PlayerEventHolder
 import com.lovegaoshi.kotlinaudio.models.AudioItem
 import com.lovegaoshi.kotlinaudio.models.audioItem2MediaItem
@@ -39,6 +40,7 @@ import com.lovegaoshi.kotlinaudio.player.components.APMRenderersFactory
 import com.lovegaoshi.kotlinaudio.player.components.Cache
 import com.lovegaoshi.kotlinaudio.player.components.FocusManager
 import com.lovegaoshi.kotlinaudio.player.components.MediaFactory
+import com.lovegaoshi.kotlinaudio.player.components.ShownVideoTrackSelectionFactory
 import com.lovegaoshi.kotlinaudio.player.components.setupBuffer
 import com.lovegaoshi.kotlinaudio.processors.BalanceAudioProcessor
 import com.lovegaoshi.kotlinaudio.processors.EqualizerAudioProcessor
@@ -111,35 +113,18 @@ abstract class AudioPlayer internal constructor(
     var player: ForwardingPlayer
 
     // The surface of the video view on screen, null when none is. Without one
-    // the player is held to the smallest video rendition: a stream can be an
-    // HLS master whose every variant carries video, and with nothing on screen
-    // ExoPlayer still picked the best, 1080p at ~5 Mbit/s for a song in audio
-    // mode, which a mobile link cannot keep up with, so the song kept stopping
-    // to buffer. Held, not disabled: turning a video track back on restarts the
-    // whole period, audio included, while lifting the cap only steps the
-    // quality up from the next segment.
+    // the video is held to its smallest rendition (ShownVideoTrackSelection).
     // Both players follow it, so the one preparing the next track for a
-    // crossfade is ready with its video when it takes over. Declared before
-    // init: initExoPlayer reads it.
+    // crossfade is ready with its video when it takes over. Read on the
+    // playback threads. Declared before init: initExoPlayer reads it.
+    @Volatile
     var videoTextureView: TextureView? = null
         set(value) {
             if (field === value) return
             field?.let { old -> listOfNotNull(exoPlayer1, exoPlayer2).forEach { it.clearVideoTextureView(old) } }
             field = value
             value?.let { exoPlayer.setVideoTextureView(it) }
-            listOfNotNull(exoPlayer1, exoPlayer2).forEach { applyVideoTrackSelection(it) }
         }
-
-    private fun applyVideoTrackSelection(target: ExoPlayer) {
-        val builder = target.trackSelectionParameters.buildUpon()
-        if (videoTextureView == null) {
-            // Nothing fits under 1x1 at 1 bit/s, so the smallest one is taken.
-            builder.setMaxVideoSize(1, 1).setMaxVideoBitrate(1)
-        } else {
-            builder.clearVideoSizeConstraints().setMaxVideoBitrate(Int.MAX_VALUE)
-        }
-        target.trackSelectionParameters = builder.build()
-    }
 
     private var playerListener = PlayerListener()
     private val scope = MainScope()
@@ -350,6 +335,9 @@ abstract class AudioPlayer internal constructor(
             .setRenderersFactory(renderer)
             .setHandleAudioBecomingNoisy(options.handleAudioBecomingNoisy)
             .setMediaSourceFactory(MediaFactory(context, cache))
+            .setTrackSelector(
+                DefaultTrackSelector(context, ShownVideoTrackSelectionFactory { videoTextureView != null })
+            )
             .setWakeMode(setWakeMode(options.wakeMode))
             .apply {
                 setLoadControl(setupBuffer(options.bufferOptions))
@@ -366,7 +354,6 @@ abstract class AudioPlayer internal constructor(
         // All track transitions are handled by the JS side via playNext() -> load().
         // This avoids ExoPlayer trying to load queue items that don't have a URL yet.
         mPlayer.pauseAtEndOfMediaItems = true
-        applyVideoTrackSelection(mPlayer)
         nameHolder[0] = mPlayer.toString()
         // https://github.com/androidx/media/issues/2319
         mPlayer.addAnalyticsListener(AudioFxInitListener())
