@@ -32,6 +32,7 @@ import androidx.media3.session.DefaultMediaNotificationProvider
 import com.doublesymmetry.trackplayer.R
 import androidx.media.utils.MediaConstants
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.CacheBitmapLoader
@@ -140,6 +141,9 @@ class MusicService : HeadlessJsMediaService() {
         // undismissable notification for a player that is not playing.
         private const val PLACEHOLDER_MAX_AGE_MS = 10_000L
 
+        // Gemini and the Google Assistant ask from here, in the car and on the phone.
+        private const val GOOGLE_APP = "com.google.android.googlequicksearchbox"
+
         const val STATE_KEY = "state"
         const val ERROR_KEY  = "error"
         const val EVENT_KEY = "event"
@@ -227,6 +231,7 @@ class MusicService : HeadlessJsMediaService() {
     private val scope = MainScope()
     private lateinit var fakePlayer: ExoPlayer
     private var fakePlayerReleased = false
+    private lateinit var coldPlayer: ColdPlayer
     private lateinit var mediaSession: MediaLibrarySession
     private var progressUpdateJob: Job? = null
     var mediaTree: Map<String, List<MediaItem>> = HashMap()
@@ -485,7 +490,8 @@ class MusicService : HeadlessJsMediaService() {
             fakePlayer = ExoPlayer.Builder(this, placeholderRenderers)
                 .setPlaybackLooperProvider(placeholderLooperProvider)
                 .build()
-            mediaSession = buildMediaSession(fakePlayer)
+            coldPlayer = ColdPlayer(fakePlayer)
+            mediaSession = buildMediaSession(coldPlayer)
             registerAudioDeviceCallback()
             super.onCreate()
             // Same provider media3 would have built for itself (see
@@ -1866,6 +1872,41 @@ class MusicService : HeadlessJsMediaService() {
 
     private fun isPlayerSetUp(): Boolean = ::player.isInitialized
 
+    /**
+     * The placeholder as the session drives it, which can hold a song asked for before any JS
+     * (see onSetMediaItems). media3 answers such a request in one turn of the main thread:
+     * onSetMediaItems first, the same for "prepare" and "play", then this player. So only play()
+     * tells that the song is wanted, and nothing is held any more when the turn is over, whichever
+     * way it ended. Meanwhile the placeholder stands still: prepared or played with nothing in it,
+     * it would tell whoever asked that playback has stopped.
+     */
+    private class ColdPlayer(placeholder: Player) : ForwardingPlayer(placeholder) {
+        private var onPlay: (() -> Unit)? = null
+
+        fun hold(onPlay: () -> Unit) {
+            this.onPlay = onPlay
+            Handler(applicationLooper).postAtFrontOfQueue { this.onPlay = null }
+        }
+
+        override fun setMediaItems(mediaItems: List<MediaItem>, resetPosition: Boolean) {
+            if (onPlay == null) super.setMediaItems(mediaItems, resetPosition)
+        }
+
+        override fun prepare() {
+            if (onPlay == null) super.prepare()
+        }
+
+        override fun play() {
+            val held = onPlay
+            if (held == null) super.play() else held()
+        }
+    }
+
+    // The name comes from the caller, the uid from the system.
+    private fun isGoogleApp(controller: MediaSession.ControllerInfo): Boolean =
+        controller.packageName == GOOGLE_APP &&
+            packageManager.getPackagesForUid(controller.uid)?.contains(GOOGLE_APP) == true
+
     // onCreate builds a placeholder ExoPlayer for the MediaSession, and only setupPlayer() used to
     // release it. A service created and destroyed without ever being set up — a controller or
     // media-button bind in the background, which is most starts on Android TV — leaked it, and each
@@ -1949,7 +1990,7 @@ class MusicService : HeadlessJsMediaService() {
         // controller to ask is what triggers the next attempt.
         val now = SystemClock.elapsedRealtime()
         if (sessionRebuildFailures > 0 && now - lastSessionRebuildFailureAt < SESSION_REBUILD_BACKOFF_MS) return
-        val forPlayer: Player = if (::player.isInitialized) player.player else fakePlayer
+        val forPlayer: Player = if (::player.isInitialized) player.player else coldPlayer
         try {
             mediaSession = buildMediaSession(forPlayer)
         } catch (e: Exception) {
@@ -2526,13 +2567,35 @@ class MusicService : HeadlessJsMediaService() {
             }
             // Kept as well as emitted (PendingRemoteRequest): one that starts the
             // process comes before any JS can hear it.
-            if (mediaItems[0].requestMetadata.searchQuery == null) {
-                val request = Bundle().apply { putString("id", mediaItems[0].mediaId) }
-                emit(MusicEvents.BUTTON_PLAY_FROM_ID, PendingRemoteRequest.record(MusicEvents.BUTTON_PLAY_FROM_ID, request))
-            } else {
-                val request = Bundle().apply { putString("query", mediaItems[0].requestMetadata.searchQuery) }
-                emit(MusicEvents.BUTTON_PLAY_FROM_SEARCH, PendingRemoteRequest.record(MusicEvents.BUTTON_PLAY_FROM_SEARCH, request))
+            fun tellJs() {
+                if (mediaItems[0].requestMetadata.searchQuery == null) {
+                    val request = Bundle().apply { putString("id", mediaItems[0].mediaId) }
+                    emit(MusicEvents.BUTTON_PLAY_FROM_ID, PendingRemoteRequest.record(MusicEvents.BUTTON_PLAY_FROM_ID, request))
+                } else {
+                    val request = Bundle().apply { putString("query", mediaItems[0].requestMetadata.searchQuery) }
+                    emit(MusicEvents.BUTTON_PLAY_FROM_SEARCH, PendingRemoteRequest.record(MusicEvents.BUTTON_PLAY_FROM_SEARCH, request))
+                }
             }
+            // Before any JS there is nobody to hear the request, and the Google app is not one
+            // of the controllers onConnect starts JS for: it also connects just to browse. A
+            // song asked of Gemini was kept for a JS that never came, and Gemini gave up after
+            // 10 s, every time, until the app was opened (124ckhdh402). A "prepare" is neither
+            // kept nor starts anything. Only a platform controller's request (playFromSearch and
+            // the like) is answered in one turn, as ColdPlayer needs, and Gemini's is one.
+            if (!isPlayerSetUp() && !isLeanback && isGoogleApp(controller) &&
+                controller.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION) {
+                coldPlayer.hold {
+                    tellJs()
+                    // As onPlaybackResumption does. The promotion it arms is wanted here: Android
+                    // lets the service go foreground for 10 s from this request, and the song may
+                    // come later.
+                    if (!commandStarted) this@MusicService.onStartCommand(null, 0, 0)
+                }
+                return Futures.immediateFuture(
+                    MediaSession.MediaItemsWithStartPosition(ImmutableList.of(), C.INDEX_UNSET, C.TIME_UNSET)
+                )
+            }
+            tellJs()
             return super.onSetMediaItems(
                 mediaSession,
                 controller,

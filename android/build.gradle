@@ -61,6 +61,11 @@ android {
             java.srcDirs += ["build/generated/source/codegen"]
         }
     }
+
+    // The service's own strings, for the JVM tests that run it (RemotePlayColdStartTest).
+    testOptions {
+        unitTests.includeAndroidResources = true
+    }
 }
 
 repositories {
@@ -116,4 +121,6 @@ dependencies {
     implementation "androidx.car.app:app:1.7.0"
 
     testImplementation 'junit:junit:4.13.2'
+    // The media service itself, on the JVM (RemotePlayColdStartTest).
+    testImplementation 'org.robolectric:robolectric:4.18.1'
 }
