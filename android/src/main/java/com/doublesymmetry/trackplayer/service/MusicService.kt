@@ -799,16 +799,26 @@ class MusicService : HeadlessJsMediaService() {
                 // A song that plays or loads gets media3's controls and the foreground with them. One
                 // that was loaded and never played, or failed, keeps its paused controls, which can be
                 // dismissed. Without a song there is nothing to show and the placeholder goes.
+                var coming = false
                 if (stage == 2 && !isMediaSessionReleased) {
                     val state = player.player.playbackState
-                    val coming = playerWantsToPlay() && (state == Player.STATE_BUFFERING || state == Player.STATE_READY)
-                    onUpdateNotification(mediaSession, coming)
+                    coming = playerWantsToPlay() && (state == Player.STATE_BUFFERING || state == Player.STATE_READY)
+                    if (coming) {
+                        onUpdateNotification(mediaSession, true)
+                    } else {
+                        // Straight to media3: our own policy would keep the foreground while the app
+                        // is visible, and a paused song would then hold it after the app is left.
+                        super@MusicService.onUpdateNotification(mediaSession, false)
+                        placeholderStanding = false
+                    }
                 }
-                if (placeholderStanding) {
+                // When Android refuses media3's promotion of a song that is coming, the placeholder
+                // is what keeps the foreground: it stays, and the next player event replaces it.
+                if (placeholderStanding && !coming) {
                     ServiceCompat.stopForeground(this@MusicService, ServiceCompat.STOP_FOREGROUND_REMOVE)
                     placeholderStanding = false
                 }
-                Timber.tag("APM").d("retirePlaceholder: nothing began playing (stage $stage)")
+                Timber.tag("APM").d("retirePlaceholder: ${if (coming) "the song is on its way" else "nothing began playing"} (stage $stage)")
             } catch (e: Exception) {
                 Timber.tag("APM").e(e, "retirePlaceholder: could not demote")
             }
@@ -969,18 +979,20 @@ class MusicService : HeadlessJsMediaService() {
         // deadline that may not refresh the notification: a placeholder there would cover the
         // paused controls and then take them down. The service's own onStartCommand(null, ...)
         // wakes owe nothing either.
-        if (notForeground && (backgrounded || isDeadlineStart(intent)) && !fallbackArmed) {
-            fallbackArmed = true
+        val deadlineStart = isDeadlineStart(intent)
+        if (notForeground && deadlineStart && !::player.isInitialized) {
             // Without a player media3 has nothing to show for seconds, so there is no race to let
             // it win. When the process is frozen within those seconds, as some phones do to one
             // started in the background, the fallback never runs and the system kills the process
             // at its deadline. A foreground service is not frozen. Only for a start with a
             // deadline: a connecting controller also gets here, and most of those lead nowhere.
-            if (::player.isInitialized || !isDeadlineStart(intent)) {
-                foregroundWatchdogHandler.postDelayed(promoteForPendingStart, FOREGROUND_PROMOTE_FALLBACK_MS)
-            } else {
-                promoteForPendingStart.run()
-            }
+            // One that connected just before may have armed the fallback: this start does not wait
+            // for it.
+            foregroundWatchdogHandler.removeCallbacks(promoteForPendingStart)
+            promoteForPendingStart.run()
+        } else if (notForeground && (backgrounded || deadlineStart) && !fallbackArmed) {
+            fallbackArmed = true
+            foregroundWatchdogHandler.postDelayed(promoteForPendingStart, FOREGROUND_PROMOTE_FALLBACK_MS)
         }
 
         val openingFromPlay = isMediaButton && !commandStarted && !::player.isInitialized &&
