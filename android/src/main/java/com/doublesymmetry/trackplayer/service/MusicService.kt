@@ -141,6 +141,11 @@ class MusicService : HeadlessJsMediaService() {
         // undismissable notification for a player that is not playing.
         private const val PLACEHOLDER_MAX_AGE_MS = 10_000L
 
+        // The longest a start may keep the placeholder, whatever it is still waiting for: past this
+        // the song does not come, and nothing else would take the placeholder down.
+        private const val PLACEHOLDER_LONGEST_MS = 60_000L
+        private const val PLACEHOLDER_CHECK_MS = 1_000L
+
         // Gemini and the Google Assistant ask from here, in the car and on the phone.
         private const val GOOGLE_APP = "com.google.android.googlequicksearchbox"
 
@@ -650,7 +655,9 @@ class MusicService : HeadlessJsMediaService() {
             // to replace it with the real notification; if playback never starts, take it down
             // ourselves rather than leave an ongoing notification for a silent player.
             foregroundWatchdogHandler.removeCallbacks(retirePlaceholder)
-            foregroundWatchdogHandler.postDelayed(retirePlaceholder, PLACEHOLDER_MAX_AGE_MS)
+            servedStartAt = SystemClock.elapsedRealtime()
+            startStage = -1
+            foregroundWatchdogHandler.post(retirePlaceholder)
         } catch (e: Exception) {
             // Same reasoning as the catch in onUpdateNotification: on Android 12+ a promotion the
             // system no longer considers allowed throws, and crashing here would be strictly worse
@@ -767,16 +774,58 @@ class MusicService : HeadlessJsMediaService() {
      * Otherwise the start that forced the promotion led nowhere, and the service should stop
      * being foreground instead of holding an ongoing notification the user cannot dismiss.
      */
-    private val retirePlaceholder = Runnable {
-        if (!placeholderStanding || isPlaybackOngoing() || playerWantsToPlay() || isShuttingDown) return@Runnable
-        try {
-            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-            placeholderStanding = false
-            Timber.tag("APM").d("retirePlaceholder: nothing began playing, placeholder removed")
-        } catch (e: Exception) {
-            Timber.tag("APM").e(e, "retirePlaceholder: could not demote")
+    private val retirePlaceholder = object : Runnable {
+        override fun run() {
+            if (isShuttingDown || !placeholderStanding) return
+            val now = SystemClock.elapsedRealtime()
+            val stage = when {
+                !::player.isInitialized -> 0
+                player.player.currentTimeline.isEmpty -> 1
+                else -> 2
+            }
+            if (stage != startStage) {
+                startStage = stage
+                startStageAt = now
+            }
+            // A slow phone needs more than ten seconds to start JS alone, so the ten seconds count
+            // from the last step the start made: the player created, then the song loaded.
+            val underWay = stage == 0 || now - startStageAt < PLACEHOLDER_MAX_AGE_MS || playerWantsToPlay()
+            if (underWay && now - servedStartAt < PLACEHOLDER_LONGEST_MS) {
+                foregroundWatchdogHandler.postDelayed(this, PLACEHOLDER_CHECK_MS)
+                return
+            }
+            servedStartAt = 0L
+            try {
+                // A song that plays or loads gets media3's controls and the foreground with them. One
+                // that was loaded and never played, or failed, keeps its paused controls, which can be
+                // dismissed. Without a song there is nothing to show and the placeholder goes.
+                if (stage == 2 && !isMediaSessionReleased) {
+                    val state = player.player.playbackState
+                    val coming = playerWantsToPlay() && (state == Player.STATE_BUFFERING || state == Player.STATE_READY)
+                    onUpdateNotification(mediaSession, coming)
+                }
+                if (placeholderStanding) {
+                    ServiceCompat.stopForeground(this@MusicService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    placeholderStanding = false
+                }
+                Timber.tag("APM").d("retirePlaceholder: nothing began playing (stage $stage)")
+            } catch (e: Exception) {
+                Timber.tag("APM").e(e, "retirePlaceholder: could not demote")
+            }
         }
     }
+
+    /**
+     * When the start that brought up the placeholder was served, 0 once media3 has taken over or
+     * [retirePlaceholder] has decided. In between the song is on its way: the service must not leave
+     * the foreground, because from the background it may not go back to it, and the song would play
+     * without it.
+     */
+    private var servedStartAt = 0L
+
+    /** How far that start has come (see [retirePlaceholder]), and since when. */
+    private var startStage = -1
+    private var startStageAt = 0L
 
     /**
      * True only while OUR placeholder is the notification on screen.
@@ -922,7 +971,16 @@ class MusicService : HeadlessJsMediaService() {
         // wakes owe nothing either.
         if (notForeground && (backgrounded || isDeadlineStart(intent)) && !fallbackArmed) {
             fallbackArmed = true
-            foregroundWatchdogHandler.postDelayed(promoteForPendingStart, FOREGROUND_PROMOTE_FALLBACK_MS)
+            // Without a player media3 has nothing to show for seconds, so there is no race to let
+            // it win. When the process is frozen within those seconds, as some phones do to one
+            // started in the background, the fallback never runs and the system kills the process
+            // at its deadline. A foreground service is not frozen. Only for a start with a
+            // deadline: a connecting controller also gets here, and most of those lead nowhere.
+            if (::player.isInitialized || !isDeadlineStart(intent)) {
+                foregroundWatchdogHandler.postDelayed(promoteForPendingStart, FOREGROUND_PROMOTE_FALLBACK_MS)
+            } else {
+                promoteForPendingStart.run()
+            }
         }
 
         val openingFromPlay = isMediaButton && !commandStarted && !::player.isInitialized &&
@@ -1560,20 +1618,6 @@ class MusicService : HeadlessJsMediaService() {
      */
     fun isForegroundService(): Boolean = isPlaybackOngoing()
 
-    /**
-     * Whether this process is at foreground-service importance or better right now, i.e. some
-     * foreground service of the app is running (see case 3c in [onUpdateNotification]). A read
-     * that fails counts as "no": the promotion is then simply not attempted, as before.
-     */
-    private fun processHoldsForegroundService(): Boolean = try {
-        val info = ActivityManager.RunningAppProcessInfo()
-        ActivityManager.getMyMemoryState(info)
-        info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE
-    } catch (e: Throwable) {
-        Timber.tag("APM").w(e, "could not read the process importance")
-        false
-    }
-
     @MainThread
     private fun observeEvents() {
         scope.launch {
@@ -1781,6 +1825,15 @@ class MusicService : HeadlessJsMediaService() {
     }
 
     override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        // Our placeholder holds the foreground for a song that is on its way. Until that song plays,
+        // media3 would leave the foreground: it removes the notification while it has nothing to
+        // show, and demotes for a song that is loaded and not playing yet. The song would then play
+        // in a background service. retirePlaceholder ends this when none comes. With an empty queue
+        // media3 removes the notification even while it asks for the foreground, as it does in the
+        // ten minutes after a pause.
+        if (placeholderStanding && servedStartAt != 0L &&
+            (!startInForegroundRequired || session.player.currentTimeline.isEmpty)
+        ) return
         // Foreground-service promotion policy. Three cases, because the illegal
         // operation on Android 12+ is *starting* a foreground service from the
         // background — not keeping (or updating) one that is already running:
@@ -1804,16 +1857,17 @@ class MusicService : HeadlessJsMediaService() {
         //     case: `foregrounded` is false and isForegroundService() is still false, because
         //     playback has not begun — the button *was* the request to begin it — so it fell into
         //     case 3 and silently starved the start. That is the residual ANR on every version.
-        //  3b. App backgrounded and NOT a foreground service → never promote. This is the
-        //     illegal start that crashed (bump 4.1.57): media3 loads the notification's
-        //     album art asynchronously (DefaultMediaNotificationProvider's
-        //     OnBitmapLoadedFutureCallback) and, once the bitmap arrives, calls
-        //     Context.startForegroundService() from the background on a deferred
-        //     main-looper callback that ESCAPES the try/catch below — media3 1.8.0 neither
-        //     guards that path nor routes it to onForegroundServiceStartNotAllowedException()
-        //     (that listener only fires from the MediaButtonReceiver start path). Since the
-        //     policy below cannot reach that path at all, it is caught at its own source
-        //     instead, by ForegroundSafeNotificationProvider (installed in onCreate).
+        //  3b. App backgrounded and NOT a foreground service → promote when media3 asks for it, i.e.
+        //     when a song plays, and take a refusal. Android allows this start in the cases that
+        //     matter: the play key or the system's media controls after a long pause (both give the
+        //     app a few seconds in which it may start one), another foreground service of the app
+        //     holding the process (its embed media service, handing the track over), any start on
+        //     Android 8-11. Never trying, as this did until 4.1.110, left those songs playing in a
+        //     background service, which Android freezes or kills. The refused ones throw
+        //     ForegroundServiceStartNotAllowedException: the catch below takes it, and
+        //     ForegroundSafeNotificationProvider (installed in onCreate) the one from media3's
+        //     deferred artwork callback, which never comes through here and crashed the app before
+        //     that provider was there (bump 4.1.57).
         //
         // Case 2 is what 4.1.57 got wrong by passing a flat `foregrounded`: it demoted a
         // healthy, *playing* foreground service ~30s into every background session. The
@@ -1826,20 +1880,7 @@ class MusicService : HeadlessJsMediaService() {
         // false to TRUE. Nothing here can demote a service that media3 wants foreground — that
         // is what 4.1.57 got wrong, and the freeze it caused must not come back.
         val pendingForegroundStart = hasPendingForegroundStart()
-        val required = if (AppForegroundTracker.foregrounded) {
-            true
-        } else if (pendingForegroundStart) {
-            true
-        } else {
-            // 3c. Another foreground service already holds the process (the app's embed
-            //     media service, carrying the track across an embed -> direct hand-over).
-            //     Android grants such a process the right to start one more from the
-            //     background (PROCESS_CAPABILITY_BFSL at PROCESS_STATE_FOREGROUND_SERVICE),
-            //     so this is not the refused start of case 3b. Without it MusicService
-            //     could never take over with the screen off, and the app's service would
-            //     have to stay up for the whole direct track.
-            startInForegroundRequired && (isForegroundService() || processHoldsForegroundService())
-        }
+        val required = AppForegroundTracker.foregrounded || pendingForegroundStart || startInForegroundRequired
         // Honoured exactly once, whatever super does with it below: if the promotion succeeds the
         // deadline is satisfied and the flag is stale; if it throws, retrying on a later
         // notification update would be a genuine background start, which is the illegal one.
@@ -1858,15 +1899,24 @@ class MusicService : HeadlessJsMediaService() {
             notePromotionSeen()
             foregroundWatchdogHandler.post(confirmPromotion)
             // media3 has rendered its own notification over ours, so the placeholder is gone and
-            // retirePlaceholder must not touch what replaced it.
+            // retirePlaceholder must not take down what replaced it.
             placeholderStanding = false
+            servedStartAt = 0L
             foregroundWatchdogHandler.removeCallbacks(retirePlaceholder)
         } catch (e: IllegalStateException) {
             // On Android 12+ media3 may still try to promote the notification to a foreground
             // service while the app is backgrounded/restricted, throwing
             // ForegroundServiceStartNotAllowedException (a subclass of IllegalStateException).
             // Swallow it instead of crashing; the notification simply isn't promoted to FGS.
-            Timber.tag("APM").e(e, "onUpdateNotification: foreground start not allowed")
+            Timber.tag("APM").w(e, "onUpdateNotification: foreground start not allowed")
+            // media3 threw before it posted anything: show the notification without the service.
+            if (!placeholderStanding) {
+                try {
+                    super.onUpdateNotification(session, false)
+                } catch (again: IllegalStateException) {
+                    Timber.tag("APM").w(again, "onUpdateNotification: no notification either")
+                }
+            }
         }
     }
 
@@ -2132,6 +2182,7 @@ class MusicService : HeadlessJsMediaService() {
         reEmittedBrowse.clear()
         playPauseTapCount = 0
         placeholderStanding = false
+        servedStartAt = 0L
         pendingForegroundStartAt = 0L
         unregisterAudioDeviceCallback()
         if (::player.isInitialized) {
