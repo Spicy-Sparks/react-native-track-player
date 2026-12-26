@@ -1,4 +1,8 @@
 export interface RemoteDuckEvent {
+  /** iOS audio-session event. An end without resume also has paused=true. */
+  interruptionPhase?: 'began' | 'ended';
+  /** Raw iOS interruption reason, when supplied. Zero is the default reason. */
+  interruptionReason?: number;
   /**
    * On Android when true the player should pause playback, when false the
    * player may resume playback. On iOS when true the playback was paused and

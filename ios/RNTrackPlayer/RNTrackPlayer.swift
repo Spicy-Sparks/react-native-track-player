@@ -233,30 +233,29 @@ public class RNTrackPlayer: NSObject, AudioSessionControllerDelegate {
     // MARK: - AudioSessionControllerDelegate
 
     public func handleInterruption(type: InterruptionType) {
+        handleInterruption(type: type, reason: nil)
+    }
+
+    public func handleInterruption(type: InterruptionType, reason: UInt?) {
+        var event: [String: Any] = [:]
+        if let reason = reason { event["interruptionReason"] = reason }
         switch type {
         case .began:
-            // Interruption began, take appropriate actions (save state, update user interface)
-            emit(event: EventType.RemoteDuck, body: [
-                "paused": true,
-                "playWhenReady": player.playWhenReady
-            ])
+            event["interruptionPhase"] = "began"
+            event["paused"] = true
+            event["playWhenReady"] = player.playWhenReady
         case let .ended(shouldResume):
+            event["interruptionPhase"] = "ended"
+            event["paused"] = !shouldResume
             if shouldResume {
-                if (shouldResumePlaybackAfterInterruptionEnds) {
+                if shouldResumePlaybackAfterInterruptionEnds {
                     playWithAudioSession()
                 }
-                // Interruption Ended - playback should resume
-                emit(event: EventType.RemoteDuck, body: [
-                    "paused": false
-                ])
             } else {
-                // Interruption Ended - playback should NOT resume
-                emit(event: EventType.RemoteDuck, body: [
-                    "paused": true,
-                    "permanent": true
-                ])
+                event["permanent"] = true
             }
         }
+        emit(event: EventType.RemoteDuck, body: event)
     }
 
     // MARK: - Bridged Methods
