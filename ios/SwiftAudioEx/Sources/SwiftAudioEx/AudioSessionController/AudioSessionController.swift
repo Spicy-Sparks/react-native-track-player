@@ -17,6 +17,13 @@ public enum InterruptionType: Equatable {
 
 public protocol AudioSessionControllerDelegate: AnyObject {
     func handleInterruption(type: InterruptionType)
+    func handleInterruption(type: InterruptionType, reason: UInt?)
+}
+
+public extension AudioSessionControllerDelegate {
+    func handleInterruption(type: InterruptionType, reason: UInt?) {
+        handleInterruption(type: type)
+    }
 }
 
 /**
@@ -115,17 +122,26 @@ public class AudioSessionController {
                 return
         }
         
+        // Read only the optional numeric reason from this notification. An
+        // absent reason is distinct from the explicit default (zero).
+        let reason: UInt?
+        if #available(iOS 14.5, *) {
+            reason = userInfo[AVAudioSessionInterruptionReasonKey] as? UInt
+        } else {
+            reason = nil
+        }
+
         switch type {
         case .began:
-            delegate?.handleInterruption(type: .began)
+            delegate?.handleInterruption(type: .began, reason: reason)
         case .ended:
             guard let typeValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt else {
-                delegate?.handleInterruption(type: .ended(shouldResume: false))
+                delegate?.handleInterruption(type: .ended(shouldResume: false), reason: reason)
                 return
             }
             
             let options = AVAudioSession.InterruptionOptions(rawValue: typeValue)
-            delegate?.handleInterruption(type: .ended(shouldResume: options.contains(.shouldResume)))
+            delegate?.handleInterruption(type: .ended(shouldResume: options.contains(.shouldResume)), reason: reason)
         @unknown default: return
         }
     }

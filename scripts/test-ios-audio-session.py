@@ -25,7 +25,8 @@ def method(signature):
 methods = [method('private func configureAudioSession()'),
            method('public func play(resolve:'),
            method('public func setPlayWhenReady(playWhenReady:'),
-           method('public func handleInterruption(type:')]
+           method('public func handleInterruption(type: InterruptionType)'),
+           method('public func handleInterruption(type: InterruptionType, reason:')]
 if 'private func playWithAudioSession()' in source:
     methods.append(method('private func playWithAudioSession()'))
 
@@ -124,6 +125,14 @@ check("empty queue deactivates instead of acquiring audio", AVAudioSession.share
 m = fresh(); m.shouldResumePlaybackAfterInterruptionEnds = true
 m.handleInterruption(type: .ended(shouldResume: false))
 check("non-resumable interruption never activates audio", AVAudioSession.shared.calls.isEmpty && m.events.last?["permanent"] as? Bool == true)
+check("end without resume is labelled as an end", m.events.last?["interruptionPhase"] as? String == "ended")
+m = fresh()
+m.handleInterruption(type: .began, reason: 0)
+check("an explicit default reason survives the bridge", m.events.last?["interruptionReason"] as? UInt == 0 && m.events.last?["interruptionPhase"] as? String == "began")
+m.handleInterruption(type: .ended(shouldResume: true))
+check("resume has no stale reason", m.events.last?["interruptionReason"] == nil && m.events.last?["paused"] as? Bool == false)
+m.handleInterruption(type: .began, reason: 3)
+check("a background interruption retains its reason and pauses", m.events.last?["interruptionReason"] as? UInt == 3 && m.events.last?["paused"] as? Bool == true)
 print("\(cases - failures)/\(cases) checks passed")
 exit(failures == 0 ? 0 : 1)
 '''.replace('__METHODS__', '\n'.join(methods))
