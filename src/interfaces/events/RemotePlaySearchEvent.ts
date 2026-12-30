@@ -12,7 +12,8 @@ export interface RemotePlaySearchEvent {
     "query": "seat"} 
   */
   query: string;
-  focus?: 'artist' | 'album' | 'playlist' | 'genre';
+  /** What the words stand for, when the assistant says it (Android). */
+  focus?: 'artist' | 'album' | 'playlist' | 'genre' | 'song';
   title?: string;
   artist?: string;
   album?: string;
