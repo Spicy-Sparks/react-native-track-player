@@ -69,6 +69,7 @@ import com.doublesymmetry.trackplayer.utils.BundleUtils
 import com.doublesymmetry.trackplayer.utils.BundleUtils.setRating
 import com.doublesymmetry.trackplayer.utils.CoilBitmapLoader
 import com.doublesymmetry.trackplayer.utils.buildMediaItem
+import com.doublesymmetry.trackplayer.utils.voiceRequest
 import com.doublesymmetry.trackplayer.video.TrackPlayerVideoView
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.jstasks.HeadlessJsTaskConfig
@@ -2563,7 +2564,7 @@ class MusicService : HeadlessJsMediaService() {
                     val request = Bundle().apply { putString("id", mediaItems[0].mediaId) }
                     emit(MusicEvents.BUTTON_PLAY_FROM_ID, PendingRemoteRequest.record(MusicEvents.BUTTON_PLAY_FROM_ID, request))
                 } else {
-                    val request = Bundle().apply { putString("query", mediaItems[0].requestMetadata.searchQuery) }
+                    val request = voiceRequest(mediaItems[0].requestMetadata)
                     emit(MusicEvents.BUTTON_PLAY_FROM_SEARCH, PendingRemoteRequest.record(MusicEvents.BUTTON_PLAY_FROM_SEARCH, request))
                 }
             }

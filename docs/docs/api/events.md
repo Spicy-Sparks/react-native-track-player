@@ -119,7 +119,7 @@ In the case where `query` is empty, feel free to select any track to play.
 | Param    | Type     | Description   |
 | -------- | -------- | ------------- |
 | query    | `string` | The search query |
-| focus    | `string` | The focus of the search. One of `artist`, `album`, `playlist` or `genre` |
+| focus    | `string` | What the query stands for, when the assistant says it. One of `artist`, `album`, `playlist`, `genre` or `song` |
 | title    | `string` | The track title |
 | artist   | `string` | The track artist |
 | album    | `string` | The track album |

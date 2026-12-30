@@ -7,6 +7,8 @@ import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.os.Bundle
 import android.os.Looper
+import android.os.Parcel
+import android.provider.MediaStore
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -118,6 +120,52 @@ class RemotePlayColdStartTest {
         val (event, data) = PendingRemoteRequest.take()!!
         assertEquals(MusicEvents.BUTTON_PLAY_FROM_SEARCH, event)
         assertEquals("Albachiara Vasco Rossi", data.getString("query"))
+    }
+
+    /** "Beatrice" can be a song or a playlist: the words do not tell, the assistant can. */
+    @Test
+    fun aPlaylistAskedByNameReachesJsAsAPlaylist() {
+        val data = asked("Beatrice", MediaStore.EXTRA_MEDIA_FOCUS to MediaStore.Audio.Playlists.ENTRY_CONTENT_TYPE,
+            MediaStore.EXTRA_MEDIA_PLAYLIST to "Beatrice")
+
+        assertEquals(mapOf("query" to "Beatrice", "focus" to "playlist", "playlist" to "Beatrice"), data)
+    }
+
+    @Test
+    fun aSongReachesJsWithItsTitleArtistAndAlbum() {
+        val data = asked("Albachiara Vasco Rossi", MediaStore.EXTRA_MEDIA_FOCUS to "vnd.android.cursor.item/audio",
+            MediaStore.EXTRA_MEDIA_TITLE to "Albachiara", MediaStore.EXTRA_MEDIA_ARTIST to "Vasco Rossi",
+            MediaStore.EXTRA_MEDIA_ALBUM to "Non siamo mica gli americani!")
+
+        assertEquals(mapOf("query" to "Albachiara Vasco Rossi", "focus" to "song", "title" to "Albachiara",
+            "artist" to "Vasco Rossi", "album" to "Non siamo mica gli americani!"), data)
+    }
+
+    @Test
+    fun anArtistAnAlbumAndAGenreSayWhatTheyAre() {
+        for ((type, focus) in listOf(
+            MediaStore.Audio.Artists.ENTRY_CONTENT_TYPE to "artist",
+            MediaStore.Audio.Albums.ENTRY_CONTENT_TYPE to "album",
+            MediaStore.Audio.Genres.ENTRY_CONTENT_TYPE to "genre"
+        )) assertEquals(focus, asked("Vasco Rossi", MediaStore.EXTRA_MEDIA_FOCUS to type)["focus"])
+    }
+
+    /** What Gemini sends for a song: the kind is "anything", and it names nothing. */
+    @Test
+    fun plainWordsReachJsAsBefore() {
+        val words = mapOf("query" to "Albachiara Vasco Rossi")
+
+        assertEquals(words, asked("Albachiara Vasco Rossi"))
+        assertEquals(words, asked("Albachiara Vasco Rossi", MediaStore.EXTRA_MEDIA_FOCUS to "vnd.android.cursor.item/*",
+            "android.intent.extra.user_query_language" to "it-IT", MediaStore.EXTRA_MEDIA_PLAYLIST to " "))
+    }
+
+    /** They come from another app, and Android reads them only when somebody looks inside. */
+    @Test
+    fun extrasThatCannotBeReadLeaveTheWords() {
+        ask("onPlayFromSearch", "Azzurro", unreadable())
+
+        assertEquals("Azzurro", PendingRemoteRequest.take()!!.second.getString("query"))
     }
 
     @Test
@@ -236,10 +284,34 @@ class RemotePlayColdStartTest {
     private fun bindAsTheCarDoes() = service.onBind(Intent("android.media.browse.MediaBrowserService"))
 
     /** What the system's session tells media3's, which keeps it to itself. */
-    private fun ask(method: String, query: String) {
+    private fun ask(method: String, query: String, extras: Bundle = Bundle.EMPTY) {
         val stub = inside(inside(session, "impl"), "sessionLegacyStub")
         stub.javaClass.getMethod(method, String::class.java, Bundle::class.java)
-            .apply { isAccessible = true }.invoke(stub, query, Bundle.EMPTY)
+            .apply { isAccessible = true }.invoke(stub, query, extras)
+    }
+
+    /** What JS gets of a request with these extras, but for its number. */
+    private fun asked(query: String, vararg extras: Pair<String, String>): Map<String, String?> {
+        ask("onPlayFromSearch", query, Bundle().apply { extras.forEach { (key, value) -> putString(key, value) } })
+        val (event, data) = PendingRemoteRequest.take()!!
+        assertEquals(MusicEvents.BUTTON_PLAY_FROM_SEARCH, event)
+        return (data.keySet() - PendingRemoteRequest.SEQ_KEY).associateWith { data.getString(it) }
+    }
+
+    /** A bundle as another process sends it, with a value of no known type inside. */
+    private fun unreadable(): Bundle {
+        val content = Parcel.obtain().apply {
+            writeInt(1)
+            writeString(MediaStore.EXTRA_MEDIA_FOCUS)
+            writeInt(9999)
+        }
+        return Parcel.obtain().run {
+            writeInt(content.dataSize())
+            writeInt(BUNDLE_MAGIC)
+            appendFrom(content, 0, content.dataSize())
+            setDataPosition(0)
+            readBundle(null)!!
+        }
     }
 
     private val callback get() = inside(inside(session, "impl"), "callback") as MediaLibrarySession.Callback
@@ -271,5 +343,6 @@ class RemotePlayColdStartTest {
         const val GOOGLE_APP = "com.google.android.googlequicksearchbox"
         const val GOOGLE_UID = 10_100
         const val OTHER_UID = 10_200
+        const val BUNDLE_MAGIC = 0x4C444E42 // "BNDL"
     }
 }
