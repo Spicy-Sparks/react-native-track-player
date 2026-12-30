@@ -221,7 +221,7 @@ class RemotePlayColdStartTest {
      * Android binds the service for the car once and keeps handing out that binder for as long as
      * the service lives, and the binder belongs to one session. The task can go before the player
      * is set up: swiped from the recents with music in the car, the app kills its process inside
-     * onTaskRemoved, and Android restarts the service for the car and makes the call again.
+     * onTaskRemoved, and Android restarts the service for the car and can make the call again.
      */
     @Test
     fun theCarKeepsItsSessionWhenTheTaskGoesBeforeThePlayerIsSetUp() {

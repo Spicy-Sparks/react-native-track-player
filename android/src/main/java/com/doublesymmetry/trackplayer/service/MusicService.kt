@@ -213,8 +213,8 @@ class MusicService : HeadlessJsMediaService() {
         // taken for the life of the process, and the next MusicService.onCreate would die on it
         // (Lyra vc 78, API 28-36). The counter is process-wide: only the first session built in a
         // process keeps the default id, and that of any later MusicService in the same process
-        // gets "trackplayer.<n>". The id is never shown to a controller: Android Auto, media
-        // buttons and the notification follow the session and its token, not this string.
+        // gets "trackplayer.<n>". Android Auto, media buttons and the notification follow the
+        // session and its token, not this string.
         private val sessionBuilds = AtomicInteger(0)
         private const val SESSION_ID_PREFIX = "trackplayer."
     }
@@ -2011,8 +2011,8 @@ class MusicService : HeadlessJsMediaService() {
             .tag("APM")
             .d("onTaskRemoved: ${::player.isInitialized}, $appKilledPlaybackBehavior")
         // Nothing is set up, so nothing to stop. The session stays, as the service does: Android
-        // hands a bound car the same binder until the service is gone, and that binder belongs to
-        // this session. Android makes this call again in the process it restarts after the kill
+        // hands the car the same binder until the service is gone, and that binder belongs to this
+        // session. Android can make this call again in the process it restarts after the kill
         // below, with the car bound already.
         if (!::player.isInitialized) return
 
