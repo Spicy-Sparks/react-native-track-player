@@ -1,6 +1,7 @@
 package com.doublesymmetry.trackplayer.service
 
 import android.app.Application
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
@@ -215,6 +216,24 @@ class RemotePlayColdStartTest {
         assertSame("and not again for the second", notification, shadowOf(service).lastForegroundNotification)
         assertEquals("Azzurro", PendingRemoteRequest.take()!!.second.getString("query"))
     }
+
+    /**
+     * Android binds the service for the car once and keeps handing out that binder for as long as
+     * the service lives, and the binder belongs to one session. The task can go before the player
+     * is set up: swiped from the recents with music in the car, the app kills its process inside
+     * onTaskRemoved, and Android restarts the service for the car and can make the call again.
+     */
+    @Test
+    fun theCarKeepsItsSessionWhenTheTaskGoesBeforeThePlayerIsSetUp() {
+        val car = bindAsTheCarDoes()
+        assertNotNull(car)
+
+        service.onTaskRemoved(Intent())
+
+        assertSame("the car still holds the first one", car, bindAsTheCarDoes())
+    }
+
+    private fun bindAsTheCarDoes() = service.onBind(Intent("android.media.browse.MediaBrowserService"))
 
     /** What the system's session tells media3's, which keeps it to itself. */
     private fun ask(method: String, query: String) {
