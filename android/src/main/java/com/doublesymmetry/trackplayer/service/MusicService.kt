@@ -209,24 +209,14 @@ class MusicService : HeadlessJsMediaService() {
 
         // media3 keeps a process-wide map of live MediaSession ids and refuses a duplicate
         // ("Session ID must be unique"). It registers the id BEFORE building the session's
-        // internals, and never unregisters it if that build throws. A rebuild that fails inside
-        // onGetSession (ensureMediaSession) is swallowed by media3's MediaSessionServiceStub
-        // ("Failed to add a session to session service"), so the default id "" stays taken for
-        // the life of the process, and the next MusicService.onCreate dies on it (Lyra vc 78,
-        // API 28-36). The counter is process-wide: only the first session built in a process
-        // keeps the default id; every later build — an ensureMediaSession rebuild, or the session
-        // of any later MusicService in the same process — gets "trackplayer.<n>". The id is never
-        // shown to a controller: Android Auto, media buttons and the notification follow the
-        // session and its token, not this string.
+        // internals, and never unregisters it if that build throws: the default id "" would stay
+        // taken for the life of the process, and the next MusicService.onCreate would die on it
+        // (Lyra vc 78, API 28-36). The counter is process-wide: only the first session built in a
+        // process keeps the default id, and that of any later MusicService in the same process
+        // gets "trackplayer.<n>". The id is never shown to a controller: Android Auto, media
+        // buttons and the notification follow the session and its token, not this string.
         private val sessionBuilds = AtomicInteger(0)
         private const val SESSION_ID_PREFIX = "trackplayer."
-
-        // A failed rebuild still leaves a half-built session behind (it holds this service as
-        // its context, and may hold a system-side session). If whatever made it fail keeps
-        // failing, a controller that keeps reconnecting must not pile those up: rebuilds are
-        // spaced out and, after a few consecutive failures, given up for this service instance.
-        private const val MAX_SESSION_REBUILD_FAILURES = 3
-        private const val SESSION_REBUILD_BACKOFF_MS = 2_000L
     }
     private lateinit var player: QueuedAudioPlayer
     // Expose the internal QueuedAudioPlayer instance for other classes (e.g. TrackPlayerVideoView)
@@ -776,7 +766,7 @@ class MusicService : HeadlessJsMediaService() {
      */
     private val retirePlaceholder = object : Runnable {
         override fun run() {
-            if (isShuttingDown || !placeholderStanding) return
+            if (isMediaSessionReleased || !placeholderStanding) return
             val now = SystemClock.elapsedRealtime()
             val stage = when {
                 !::player.isInitialized -> 0
@@ -1074,13 +1064,6 @@ class MusicService : HeadlessJsMediaService() {
             emit(MusicEvents.PLAYBACK_NOT_PLAYABLE_TRACK_ACTIVE, bundle)
         }
         releaseFakePlayer()
-        // A cold-start onTaskRemoved can release the (built-once) MediaSession before we
-        // reach here, while the process keeps living. Rebuild it if so — otherwise media3
-        // is left holding a released session and can never refresh the notification
-        // (metadata + play/pause state) even though playback itself works.
-        ensureMediaSession()
-        // Only a live session takes the player. If the rebuild failed, the next one (from a
-        // controller's onGetSession) is built on player.player directly.
         if (!isMediaSessionReleased) mediaSession.player = player.player
         observeEvents()
     }
@@ -1988,14 +1971,6 @@ class MusicService : HeadlessJsMediaService() {
     // which released it again (and the system may also invoke onDestroy() on its own).
     private var isMediaSessionReleased = false
 
-    // Set once the service is being deliberately torn down (STOP_PLAYBACK_AND_REMOVE_NOTIFICATION
-    // path or onDestroy). While shutting down we must NOT rebuild the MediaSession: a system
-    // MediaController (SystemUI / Assistant / Bluetooth) reconnecting mid-teardown calls
-    // onGetSession(), and rebuilding there resurrects a zombie session on the fakePlayer in a
-    // dying service — the controllers keep re-poking it, pinning the CPU (Samsung "Excessive CPU").
-    @Volatile
-    private var isShuttingDown = false
-
     @MainThread
     private fun releaseMediaSession() {
         if (isMediaSessionReleased || !::mediaSession.isInitialized) return
@@ -2029,62 +2004,22 @@ class MusicService : HeadlessJsMediaService() {
             .build()
     }
 
-    // The MediaSession is built once in onCreate(). A spurious onTaskRemoved (e.g. an
-    // aggressive OEM relaunching a stale task during a cold start, before setupPlayer())
-    // releases it while the process keeps living, permanently orphaning it: media3 then
-    // holds a released session and silently drops every notification metadata / playback
-    // state update, even though the ExoPlayer set up afterwards still plays audio and
-    // handles button presses. Rebuild the session whenever it is needed but has been
-    // released so media3 always has a live session to drive the notification.
-    private var sessionRebuildFailures = 0
-    private var lastSessionRebuildFailureAt = 0L
-
-    @MainThread
-    private fun ensureMediaSession() {
-        // Never resurrect the session while tearing the service down — that is the zombie-rebuild
-        // churn (session released by onTaskRemoved, then rebuilt from a reconnecting controller's
-        // onGetSession, spinning the CPU). The cold-start recovery this method exists for only runs
-        // while the service is alive (setupPlayer / a live controller), where isShuttingDown is false.
-        if (isShuttingDown) return
-        if (::mediaSession.isInitialized && !isMediaSessionReleased) return
-        if (sessionRebuildFailures >= MAX_SESSION_REBUILD_FAILURES) return
-        // Lazy check against the last failure's timestamp, not a scheduled retry: the next
-        // controller to ask is what triggers the next attempt.
-        val now = SystemClock.elapsedRealtime()
-        if (sessionRebuildFailures > 0 && now - lastSessionRebuildFailureAt < SESSION_REBUILD_BACKOFF_MS) return
-        val forPlayer: Player = if (::player.isInitialized) player.player else coldPlayer
-        try {
-            mediaSession = buildMediaSession(forPlayer)
-        } catch (e: Exception) {
-            // Was rethrown into media3's connect(), which swallows it anyway; here it is counted
-            // and logged, and the caller sees that the session is still released.
-            sessionRebuildFailures++
-            lastSessionRebuildFailureAt = now
-            Timber.tag("APM").e(e, "MediaSession rebuild failed ($sessionRebuildFailures/$MAX_SESSION_REBUILD_FAILURES)")
-            return
-        }
-        isMediaSessionReleased = false
-        sessionRebuildFailures = 0
-    }
-
     @MainThread
     override fun onTaskRemoved(rootIntent: Intent?) {
         onUnbind(rootIntent)
         Timber
             .tag("APM")
             .d("onTaskRemoved: ${::player.isInitialized}, $appKilledPlaybackBehavior")
-        if (!::player.isInitialized) {
-            releaseMediaSession()
-            return
-        }
+        // Nothing is set up, so nothing to stop. The session stays, as the service does: Android
+        // hands a bound car the same binder until the service is gone, and that binder belongs to
+        // this session. Android makes this call again in the process it restarts after the kill
+        // below, with the car bound already.
+        if (!::player.isInitialized) return
 
         when (appKilledPlaybackBehavior) {
             AppKilledPlaybackBehavior.PAUSE_PLAYBACK -> player.pause()
             AppKilledPlaybackBehavior.STOP_PLAYBACK_AND_REMOVE_NOTIFICATION -> {
                 Timber.tag("APM").d("onTaskRemoved: Killing service")
-                // Mark shutdown BEFORE releasing so a controller reconnecting mid-teardown
-                // (onGetSession) can't rebuild a zombie session and pin the CPU.
-                isShuttingDown = true
                 releaseMediaSession()
                 player.clear()
                 player.stop()
@@ -2153,11 +2088,6 @@ class MusicService : HeadlessJsMediaService() {
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? {
         Timber.tag("APM").d("onGetSession: ${controllerInfo.packageName}")
-        ensureMediaSession()
-        // A rebuild that failed, is backing off or was given up leaves only a released session:
-        // answer "no session", which media3 handles on every path (bind, media button, connect),
-        // instead of handing out a dead one. During shutdown the old behaviour is kept.
-        if (isMediaSessionReleased && !isShuttingDown) return null
         return mediaSession
     }
 
@@ -2179,8 +2109,6 @@ class MusicService : HeadlessJsMediaService() {
     @MainThread
     override fun onDestroy() {
         Timber.tag("APM").d("RNTP service is destroyed.")
-        // Prevent any late onGetSession() from rebuilding a zombie session during/after destroy.
-        isShuttingDown = true
         // A pending placeholder promotion must not fire against a dying service, and neither must
         // its retirement — the teardown below drops the foreground state anyway.
         foregroundWatchdogHandler.removeCallbacks(promoteForPendingStart)
