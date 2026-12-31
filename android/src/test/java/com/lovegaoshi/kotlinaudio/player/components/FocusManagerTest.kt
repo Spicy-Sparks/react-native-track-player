@@ -6,6 +6,7 @@ import com.lovegaoshi.kotlinaudio.models.FocusChangeData
 import com.lovegaoshi.kotlinaudio.models.PlayerOptions
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -174,11 +175,11 @@ class FocusManagerTest {
         focus.enter(AudioPlayerState.READY, AudioPlayerState.PLAYING)
         // AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK only lowers the volume and leaves the focus ours, so
         // playing on (or a pause/play while ducked) asks for nothing.
-        val duckReaction = system.promptStarts(focus)!!
-        assertFalse(duckReaction.pause)
+        assertNull(system.promptStarts(focus))
+        assertNull(system.promptStarts(focus))
         focus.enter(AudioPlayerState.PAUSED, AudioPlayerState.PLAYING)
         assertTrue(focus.ducked)
-        system.callEnds(focus)
+        assertNull(system.callEnds(focus, playWhenReady = true))
         assertEquals(1, system.requests)
         assertEquals(0, system.abandons)
         assertTrue(focus.hasAudioFocus)
@@ -187,15 +188,56 @@ class FocusManagerTest {
     }
 
     @Test
+    fun aPauseDuringADuckStaysPausedWhenTheVolumeReturns() {
+        val system = FakeSystem()
+        val focus = manager(system)
+        val changes = focus.duckLog()
+        focus.enter(AudioPlayerState.READY, AudioPlayerState.PLAYING)
+        assertNull(system.promptStarts(focus))
+        focus.enter(AudioPlayerState.PAUSED)
+        assertNull(system.callEnds(focus, playWhenReady = false))
+        assertEquals(listOf(true, false), changes)
+        assertTrue(focus.hasAudioFocus)
+    }
+
+    @Test
+    fun aDuckWithoutFocusDoesNotChangeTheVolumeOrSupersedeTheCall() {
+        val system = FakeSystem()
+        val focus = manager(system)
+        focus.enter(AudioPlayerState.READY, AudioPlayerState.PLAYING)
+        assertTrue(system.callStarts(focus)!!.pause)
+        assertNull(system.promptStarts(focus, playWhenReady = false))
+        assertFalse(focus.ducked)
+        assertEquals(FocusChangeData(false, false, false), system.callEnds(focus)!!.report)
+        assertTrue(system.anotherAppTakesFocus(focus)!!.pause)
+        assertNull(system.promptStarts(focus, playWhenReady = false))
+        assertFalse(focus.ducked)
+        assertFalse(focus.hasAudioFocus)
+    }
+
+    @Test
+    fun legacyClientsStillReceiveBothReportsForADuck() {
+        val system = FakeSystem()
+        val focus = manager(system, strict = false)
+        focus.enter(AudioPlayerState.READY, AudioPlayerState.PLAYING)
+        val duck = system.promptStarts(focus)!!
+        assertFalse(duck.pause)
+        assertTrue(duck.report.isPaused)
+        assertTrue(focus.ducked)
+        assertFalse(system.callEnds(focus)!!.report.isPaused)
+        assertFalse(focus.ducked)
+    }
+
+    @Test
     fun aTransientLossOnTopOfADuckStillEndsAtFullVolume() {
         val system = FakeSystem()
         val focus = manager(system)
         val duck = focus.duckLog()
         focus.enter(AudioPlayerState.READY, AudioPlayerState.PLAYING)
-        system.promptStarts(focus) // a navigation prompt
-        system.callStarts(focus) // then a call: AUDIOFOCUS_LOSS_TRANSIENT pauses
+        assertNull(system.promptStarts(focus))
+        assertEquals(FocusChangeData(true, false, true), system.callStarts(focus)!!.report)
         focus.enter(AudioPlayerState.PAUSED)
-        system.callEnds(focus) // the call ends
+        assertEquals(FocusChangeData(false, false, false), system.callEnds(focus)!!.report)
         focus.enter(AudioPlayerState.PLAYING)
         assertFalse(focus.ducked)
         assertEquals(listOf(true, false), duck)
