@@ -17,7 +17,7 @@ export interface AndroidOptions {
   appKilledPlaybackBehavior?: AppKilledPlaybackBehavior;
 
   /**
-   * Whether the remote-duck event will be triggered on every interruption
+   * Pause even when Android allows playback at a lower volume.
    */
   alwaysPauseOnInterruption?: boolean;
 
@@ -31,6 +31,9 @@ export interface AndroidOptions {
    * - a transient loss pauses a track meant to play, also while it buffers, and
    *   `playWhenReady` tells the app it was meant to play, so it can resume it
    *   when the focus comes back.
+   * - from 4.1.115, a request to duck only changes the native volume. It
+   *   emits no `RemoteDuck` on loss or gain unless
+   *   `alwaysPauseOnInterruption` is enabled.
    * @default false
    */
   strictAudioFocus?: boolean;

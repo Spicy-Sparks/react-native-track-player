@@ -140,6 +140,7 @@ class FocusManager(
      * - a start during a call does not happen (the system refuses the focus then), and JS hears
      *   `denied`; it used to play over the call;
      * - a transient loss pauses a track meant to play, also while it is still buffering.
+     * - a volume change alone stays in the player. JS treats RemoteDuck as a pause or resume.
      * Off, the player keeps the old contract: an app whose JS reads `paused` off its own state
      * would see a buffering track paused under it and never resume it.
      */
@@ -297,14 +298,21 @@ class FocusManager(
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> lendOut(playWhenReady, isPlaying)
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK ->
-                if (alwaysPauseOnInterruption) {
-                    lendOut(playWhenReady, isPlaying)
-                } else {
-                    // Only quieter: the focus stays ours, and playing on asks for nothing.
-                    ducked = true
-                    FocusReaction(pause = false, report = FocusChangeData(true, false, playWhenReady))
+                when {
+                    alwaysPauseOnInterruption -> lendOut(playWhenReady, isPlaying)
+                    strict && !hasAudioFocus -> null
+                    else -> {
+                        // This setter attenuates the output immediately. A paused RemoteDuck
+                        // would ask the JS transport to stop music that can keep playing.
+                        ducked = true
+                        if (strict) null
+                        else FocusReaction(pause = false, report = FocusChangeData(true, false, playWhenReady))
+                    }
                 }
             AudioManager.AUDIOFOCUS_GAIN -> {
+                // A call on top of a duck lends the focus out. Its return must still
+                // reach JS, which knows whether the listener wants to resume.
+                val volumeOnly = strict && ducked && hasAudioFocus && !lentOut
                 hasAudioFocus = true
                 lentOut = false
                 // Ends any duck, also one a transient loss interrupted (a navigation prompt, then
@@ -312,7 +320,8 @@ class FocusManager(
                 ducked = false
                 // The player does not start by itself: whether to resume is JS's call (the user
                 // may have paused meanwhile, the headphones may be gone).
-                FocusReaction(pause = false, report = FocusChangeData(false, false, playWhenReady))
+                if (volumeOnly) null
+                else FocusReaction(pause = false, report = FocusChangeData(false, false, playWhenReady))
             }
             else -> null
         }
