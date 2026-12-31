@@ -148,7 +148,10 @@ class QueuedAudioPlayer(
         exoPlayer.playWhenReady = playWhenReady && mayStartPlayback()
     }
 
-    override fun load(item: AudioItem) {
+    override fun load(item: AudioItem) = load(item, switchAt = null)
+
+    /** [switchAt]: the skip this load answers (see startsFor). */
+    fun load(item: AudioItem, switchAt: Long?) {
         // A load replaces the slot a staged track holds on the inactive player.
         cancelUpcoming()
         // Check if item is notPlayable
@@ -190,6 +193,8 @@ class QueuedAudioPlayer(
             if (idx in queue.indices) {
                 queue[idx] = newMediaItem
             }
+            // Not before: until here the player still has the song this one replaces.
+            startsFor(switchAt)
             players().forEach { p ->
                 p.replaceMediaItem(idx, newMediaItem)
                 // Only seek the ACTIVE wrapper. Seeking the inactive too would
@@ -218,6 +223,7 @@ class QueuedAudioPlayer(
      */
     fun add(item: AudioItem) {
         val mediaSource = parseAudioItem(item)
+        if (queue.isEmpty()) startsFor()
         queue.add(mediaSource)
         players().forEach { p -> p.addMediaItem(mediaSource) }
         exoPlayer.prepare()
@@ -239,6 +245,7 @@ class QueuedAudioPlayer(
      */
     fun add(items: List<AudioItem>) {
         val mediaSources = items.map { parseAudioItem(it) }
+        if (queue.isEmpty()) startsFor()
         queue.addAll(mediaSources)
         players().forEach { p -> p.addMediaItems(mediaSources) }
         exoPlayer.prepare()
@@ -252,6 +259,7 @@ class QueuedAudioPlayer(
      */
     fun add(items: List<AudioItem>, atIndex: Int) {
         val mediaSources = items.map { parseAudioItem(it) }
+        if (queue.isEmpty()) startsFor()
         queue.addAll(atIndex, mediaSources)
         players().forEach { p -> p.addMediaItems(atIndex, mediaSources) }
         exoPlayer.prepare()
@@ -287,6 +295,7 @@ class QueuedAudioPlayer(
      */
     fun next() {
         cancelUpcoming()
+        startsFor()
         exoPlayer.seekToNextMediaItem()
         exoPlayer.prepare()
     }
@@ -297,6 +306,7 @@ class QueuedAudioPlayer(
      */
     fun previous() {
         cancelUpcoming()
+        startsFor()
         exoPlayer.seekToPreviousMediaItem()
         exoPlayer.prepare()
     }
@@ -329,6 +339,7 @@ class QueuedAudioPlayer(
      */
     fun jumpToItem(index: Int) {
         cancelUpcoming()
+        startsFor()
         try {
             // Check if the target item is notPlayable
             val item = items.getOrNull(index)

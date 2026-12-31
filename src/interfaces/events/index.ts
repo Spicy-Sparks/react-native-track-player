@@ -16,6 +16,7 @@ export * from './RemoteSearchEvent';
 export * from './RemoteSeekEvent';
 export * from './RemoteSetRatingEvent';
 export * from './RemoteSkipEvent';
+export * from './RemoteSwitchEvent';
 export * from './RemoteBrowseEvent';
 export * from './ControllerConnectedEvent';
 export * from './FFTUpdateEvent';

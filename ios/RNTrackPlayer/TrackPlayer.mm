@@ -111,6 +111,16 @@ RCT_EXPORT_MODULE()
     [trackPlayer promotePreparedTrack:stageId expectedIncomingMediaId:mediaId expectedIncomingUrl:url resolver:resolve rejecter:reject];
 }
 
+// Android only, and JS never calls it here (canStartPreparedTrack): iOS promotes and JS starts.
+- (void)startPreparedTrack:(double)stageId expectedIncomingMediaId:(nonnull NSString *)mediaId expectedIncomingUrl:(nonnull NSString *)url switchAt:(double)switchAt resolve:(nonnull RCTPromiseResolveBlock)resolve reject:(nonnull RCTPromiseRejectBlock)reject {
+    resolve(@0);
+}
+
+// Android only: iOS has no SwitchTouchView to take back a touch from.
+- (void)dropSwitchTouch:(nonnull RCTPromiseResolveBlock)resolve reject:(nonnull RCTPromiseRejectBlock)reject {
+    resolve(nil);
+}
+
 - (void)load:(nonnull NSDictionary *)track resolve:(nonnull RCTPromiseResolveBlock)resolve reject:(nonnull RCTPromiseRejectBlock)reject {
     [trackPlayer load:track resolver:resolve rejecter:reject];
 }

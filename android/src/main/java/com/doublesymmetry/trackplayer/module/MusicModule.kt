@@ -34,6 +34,7 @@ import java.util.*
 import androidx.core.net.toUri
 import com.facebook.react.module.annotations.ReactModule
 import com.lovegaoshi.kotlinaudio.models.AudioPlayerState
+import com.lovegaoshi.kotlinaudio.player.components.SwitchIntents
 
 
 /**
@@ -560,7 +561,10 @@ class MusicModule(reactContext: ReactApplicationContext) : NativeTrackPlayerSpec
         }
         val bundle = Arguments.toBundle(data)
         if (bundle is Bundle) {
-            musicService.load(bundleToTrack(bundle))
+            // Of this load, not of the track: it must not come back with getActiveTrack.
+            val switchAt = switchTime(bundle.getDouble(MusicService.SWITCH_AT_KEY))
+            bundle.remove(MusicService.SWITCH_AT_KEY)
+            musicService.load(bundleToTrack(bundle), switchAt)
 
             // Update heart state based on rating (for notification icon)
             try {
@@ -1034,6 +1038,21 @@ class MusicModule(reactContext: ReactApplicationContext) : NativeTrackPlayerSpec
         if (verifyServiceBoundOrReject(callback)) return@launchInScope
         callback.resolve(musicService.promotePreparedTrack(id.toInt(), expectedIncomingMediaId, expectedIncomingUrl))
     }
+
+    override fun startPreparedTrack(id: Double, expectedIncomingMediaId: String,
+        expectedIncomingUrl: String, switchAt: Double, callback: Promise) = launchInScope {
+        if (verifyServiceBoundOrReject(callback)) return@launchInScope
+        callback.resolve(musicService.startPreparedTrack(
+            id.toInt(), expectedIncomingMediaId, expectedIncomingUrl, switchTime(switchAt)).toDouble())
+    }
+
+    override fun dropSwitchTouch(callback: Promise) {
+        SwitchIntents.shared.dropTouch()
+        callback.resolve(null)
+    }
+
+    /** JS sends 0, or nothing, for a load that answers no skip it can place in time. */
+    private fun switchTime(value: Double): Long? = value.takeIf { it > 0 }?.toLong()
 
     override fun crossFadePrepare(previous: Boolean, seektoDouble: Double?, callback: Promise) = launchInScope {
         if (verifyServiceBoundOrReject(callback)) return@launchInScope

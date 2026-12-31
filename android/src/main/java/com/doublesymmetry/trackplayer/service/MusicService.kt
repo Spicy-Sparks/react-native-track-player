@@ -50,6 +50,7 @@ import androidx.media3.session.SessionCommands
 import androidx.media3.session.SessionResult
 import com.lovegaoshi.kotlinaudio.models.*
 import com.lovegaoshi.kotlinaudio.player.QueuedAudioPlayer
+import com.lovegaoshi.kotlinaudio.player.components.SwitchIntents
 import com.doublesymmetry.trackplayer.HeadlessJsMediaService
 import com.doublesymmetry.trackplayer.extensions.NumberExt.Companion.toMilliseconds
 import com.doublesymmetry.trackplayer.extensions.NumberExt.Companion.toSeconds
@@ -157,6 +158,13 @@ class MusicService : HeadlessJsMediaService() {
         const val TRACK_KEY = "track"
         const val NEXT_TRACK_KEY = "nextTrack"
         const val POSITION_KEY = "position"
+        /** The skip an event reports, or a load answers (SwitchIntents). */
+        const val SWITCH_AT_KEY = "switchAt"
+
+        // The answers of startPreparedTrack.
+        const val NOT_PROMOTED = 0
+        const val PROMOTED = 1
+        const val STARTED = 2
         const val DURATION_KEY = "duration"
         const val BUFFERED_POSITION_KEY = "buffered"
 
@@ -430,14 +438,39 @@ class MusicService : HeadlessJsMediaService() {
      * as a load would. False when it no longer matches: nothing changed then.
      */
     @MainThread
-    fun promotePreparedTrack(id: Int, expectedIncomingMediaId: String, expectedIncomingUrl: String): Boolean {
+    fun promotePreparedTrack(
+        id: Int,
+        expectedIncomingMediaId: String,
+        expectedIncomingUrl: String,
+        switchAt: Long? = null,
+    ): Boolean {
         val lastPosition = player.position.toSeconds()
-        if (!player.promoteUpcoming(id, expectedIncomingMediaId, expectedIncomingUrl)) return false
+        if (!player.promoteUpcoming(id, expectedIncomingMediaId, expectedIncomingUrl, switchAt)) return false
         // The heart is left as it is: the app sets it for the track that is playing
         // (updateOptions heartState) when the track changes, and the rating staged
         // with the track may be older than that.
         emitPlaybackTrackChangedEvents(player.currentIndex, player.previousIndex, lastPosition)
         return true
+    }
+
+    /**
+     * promotePreparedTrack that also starts the track, without the trip to JS and back for a
+     * play(). Only if the music was meant to be playing: a pause that got here first stands.
+     * Returns NOT_PROMOTED, PROMOTED (paused, JS decides) or STARTED (a refused audio focus
+     * included, which JS hears of as for any play()).
+     */
+    @MainThread
+    fun startPreparedTrack(
+        id: Int,
+        expectedIncomingMediaId: String,
+        expectedIncomingUrl: String,
+        switchAt: Long?,
+    ): Int {
+        val wasPlaying = player.playWhenReady
+        if (!promotePreparedTrack(id, expectedIncomingMediaId, expectedIncomingUrl, switchAt)) return NOT_PROMOTED
+        if (!wasPlaying) return PROMOTED
+        player.play()
+        return STARTED
     }
 
     fun switchExoPlayer(
@@ -1303,8 +1336,8 @@ class MusicService : HeadlessJsMediaService() {
     }
 
     @MainThread
-    fun load(track: Track) {
-        player.load(track.toAudioItem())
+    fun load(track: Track, switchAt: Long? = null) {
+        player.load(track.toAudioItem(), switchAt)
     }
 
     @MainThread
@@ -1667,8 +1700,8 @@ class MusicService : HeadlessJsMediaService() {
                     }
                     MediaSessionCallback.PLAY -> emit(MusicEvents.BUTTON_PLAY, buttonPlayBundle())
                     MediaSessionCallback.PAUSE -> emit(MusicEvents.BUTTON_PAUSE)
-                    MediaSessionCallback.NEXT -> emit(MusicEvents.BUTTON_SKIP_NEXT)
-                    MediaSessionCallback.PREVIOUS -> emit(MusicEvents.BUTTON_SKIP_PREVIOUS)
+                    MediaSessionCallback.NEXT -> emitSwitch(MusicEvents.BUTTON_SKIP_NEXT)
+                    MediaSessionCallback.PREVIOUS -> emitSwitch(MusicEvents.BUTTON_SKIP_PREVIOUS)
                     MediaSessionCallback.STOP -> emit(MusicEvents.BUTTON_STOP)
                     MediaSessionCallback.FORWARD -> {
                         Bundle().apply {
@@ -1782,6 +1815,16 @@ class MusicService : HeadlessJsMediaService() {
             bundle.putString("code", "android-" + error.code)
         }
         return bundle
+    }
+
+    /**
+     * A Next or Previous from outside the app. Noted before JS hears of it, so that a song an
+     * earlier one was about to start stays silent (SwitchIntents), and sent with its time.
+     */
+    private fun emitSwitch(event: String) {
+        emit(event, Bundle().apply {
+            putDouble(SWITCH_AT_KEY, SwitchIntents.shared.noteCommand().toDouble())
+        })
     }
 
     @SuppressLint("VisibleForTests")
@@ -2177,8 +2220,8 @@ class MusicService : HeadlessJsMediaService() {
         when (playPauseTapCount) {
             0 -> { }
             1 -> emit(MusicEvents.BUTTON_PLAY_PAUSE)
-            2 -> emit(MusicEvents.BUTTON_SKIP_NEXT)
-            else -> emit(MusicEvents.BUTTON_SKIP_PREVIOUS)
+            2 -> emitSwitch(MusicEvents.BUTTON_SKIP_NEXT)
+            else -> emitSwitch(MusicEvents.BUTTON_SKIP_PREVIOUS)
         }
         playPauseTapCount = 0
     }
@@ -2278,11 +2321,11 @@ class MusicService : HeadlessJsMediaService() {
                     true
                 }
                 KeyEvent.KEYCODE_MEDIA_NEXT -> {
-                    emit(MusicEvents.BUTTON_SKIP_NEXT)
+                    emitSwitch(MusicEvents.BUTTON_SKIP_NEXT)
                     true
                 }
                 KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
-                    emit(MusicEvents.BUTTON_SKIP_PREVIOUS)
+                    emitSwitch(MusicEvents.BUTTON_SKIP_PREVIOUS)
                     true
                 }
                 KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD, KeyEvent.KEYCODE_MEDIA_STEP_FORWARD -> {

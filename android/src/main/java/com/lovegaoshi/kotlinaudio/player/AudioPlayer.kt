@@ -41,6 +41,8 @@ import com.lovegaoshi.kotlinaudio.player.components.Cache
 import com.lovegaoshi.kotlinaudio.player.components.FocusManager
 import com.lovegaoshi.kotlinaudio.player.components.MediaFactory
 import com.lovegaoshi.kotlinaudio.player.components.ShownVideoTrackSelectionFactory
+import com.lovegaoshi.kotlinaudio.player.components.SwitchHold
+import com.lovegaoshi.kotlinaudio.player.components.SwitchIntents
 import com.lovegaoshi.kotlinaudio.player.components.setupBuffer
 import com.lovegaoshi.kotlinaudio.processors.BalanceAudioProcessor
 import com.lovegaoshi.kotlinaudio.processors.EqualizerAudioProcessor
@@ -144,6 +146,10 @@ abstract class AudioPlayer internal constructor(
     private val balanceProcessor2 = BalanceAudioProcessor()
     private val equalizerProcessor2 = EqualizerAudioProcessor()
     private val gainProcessor2 = GainAudioProcessor()
+    // Which skip the song in each player answers, for its output to hold a start that a
+    // newer one has already replaced (SwitchHoldAudioSink).
+    private val switchHold1 = SwitchHold()
+    private val switchHold2 = SwitchHold()
 
     var alwaysPauseOnInterruption: Boolean
         get() = focusManager.alwaysPauseOnInterruption
@@ -312,7 +318,7 @@ abstract class AudioPlayer internal constructor(
                 .build()
     }
 
-    private fun initExoPlayer(name: String, eqProcessor: EqualizerAudioProcessor = equalizerProcessor, balProcessor: BalanceAudioProcessor = balanceProcessor, gainProc: GainAudioProcessor = gainProcessor): ExoPlayer {
+    private fun initExoPlayer(name: String, eqProcessor: EqualizerAudioProcessor = equalizerProcessor, balProcessor: BalanceAudioProcessor = balanceProcessor, gainProc: GainAudioProcessor = gainProcessor, switchHold: SwitchHold = switchHold1): ExoPlayer {
         // HACK: horrible memleak, but I cant think of how to track exoplayers
         val nameHolder = arrayOf("")
         val renderer = if (options.useFFTProcessor > 0) APMRenderersFactory(
@@ -326,8 +332,8 @@ abstract class AudioPlayer internal constructor(
                     }
                 }
 
-        }, arrayOf(eqProcessor, balProcessor, gainProc)) else APMRenderersFactory(
-            context, 0, null, arrayOf(eqProcessor, balProcessor, gainProc)
+        }, arrayOf(eqProcessor, balProcessor, gainProc), switchHold) else APMRenderersFactory(
+            context, 0, null, arrayOf(eqProcessor, balProcessor, gainProc), switchHold
         )
         renderer.setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
         val mPlayer = ExoPlayer
@@ -365,9 +371,9 @@ abstract class AudioPlayer internal constructor(
             cache = Cache.initCache(context, options.cacheSize)
         }
         playerEventHolder.updateAudioPlayerState(AudioPlayerState.IDLE)
-        exoPlayer1 = initExoPlayer("APM-Player1", equalizerProcessor, balanceProcessor, gainProcessor)
+        exoPlayer1 = initExoPlayer("APM-Player1", equalizerProcessor, balanceProcessor, gainProcessor, switchHold1)
         if (options.crossfade) {
-            exoPlayer2 = initExoPlayer("APM-Player2", equalizerProcessor2, balanceProcessor2, gainProcessor2)
+            exoPlayer2 = initExoPlayer("APM-Player2", equalizerProcessor2, balanceProcessor2, gainProcessor2, switchHold2)
         }
         exoPlayer = exoPlayer1
         player = if (options.nativeExample) ExampleForwardingPlayer(exoPlayer1, exoPlayer2) else APMForwardingPlayer(exoPlayer1, exoPlayer2)
@@ -663,6 +669,7 @@ abstract class AudioPlayer internal constructor(
         // Finalize the fade first so the seek acts on a single coherent active
         // wrapper (incoming at full volume, outgoing silenced + paused).
         finalizeCrossfade()
+        SwitchIntents.shared.clear()
         val positionMs = TimeUnit.MILLISECONDS.convert(duration, unit)
         exoPlayer.seekTo(positionMs)
     }
@@ -671,6 +678,7 @@ abstract class AudioPlayer internal constructor(
         // See seek(): finalize an in-flight crossfade before seeking so only the
         // active wrapper is affected.
         finalizeCrossfade()
+        SwitchIntents.shared.clear()
         val positionMs = exoPlayer.currentPosition + TimeUnit.MILLISECONDS.convert(offset, unit)
         exoPlayer.seekTo(positionMs)
     }
@@ -768,6 +776,7 @@ abstract class AudioPlayer internal constructor(
                 exoPlayer.setVideoTextureView(surface)
             }
             player.switchCrossFadePlayer()
+            startsFor()
 
             crossfadeFadingOutPlayer = prevPlayer
             crossfadeTargetVolume = fadeToVolume
@@ -867,6 +876,14 @@ abstract class AudioPlayer internal constructor(
     private fun gainProcessorOf(p: ExoPlayer): GainAudioProcessor =
         if (p === exoPlayer1) gainProcessor else gainProcessor2
 
+    /**
+     * The active player goes to another song, chosen by the skip at [switchAt] when JS knows it
+     * and right now otherwise. Called before the player is touched.
+     */
+    protected fun startsFor(switchAt: Long? = null) {
+        (if (exoPlayer === exoPlayer1) switchHold1 else switchHold2).startsFor(switchAt)
+    }
+
     private fun sourceUriOf(item: MediaItem?): String? = item?.localConfiguration?.uri?.toString()
 
     // Strings from JS go through Uri.parse on their way into a MediaItem (Track.kt),
@@ -964,9 +981,14 @@ abstract class AudioPlayer internal constructor(
      * Makes the staged track the active one if everything it was staged against still
      * holds and it is the track asked for. Playback stays paused: the caller starts it,
      * and the player's own READY/PLAYING events report it. A false answer changed
-     * nothing, and the caller loads the track as before.
+     * nothing, and the caller loads the track as before. [switchAt]: see startsFor.
      */
-    fun promoteUpcoming(id: Int, expectedIncomingMediaId: String, expectedIncomingUrl: String): Boolean {
+    fun promoteUpcoming(
+        id: Int,
+        expectedIncomingMediaId: String,
+        expectedIncomingUrl: String,
+        switchAt: Long? = null,
+    ): Boolean {
         val stage = upcomingStage ?: return false
         if (stage.id != id) return false
         val incoming = stage.incoming
@@ -1009,6 +1031,7 @@ abstract class AudioPlayer internal constructor(
         }
         currentExoPlayer = !currentExoPlayer
         exoPlayer = incoming
+        startsFor(switchAt)
         // Moves every listener (ours, the media session's) to the incoming player
         // before the outgoing one is stopped, so its stop reaches nobody.
         player.switchCrossFadePlayer()

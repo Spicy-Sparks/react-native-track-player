@@ -790,6 +790,45 @@ export async function promotePreparedTrack(
   return TrackPlayer.promotePreparedTrack(id, expectedIncomingMediaId, expectedIncomingUrl);
 }
 
+/**
+ * promotePreparedTrack that also starts the track, in the same native call (Android only).
+ *
+ * `switchAt` is when the listener skipped, on SystemClock.uptimeMillis(): what `remote-next` and
+ * `remote-previous` carry, or the time of the touch under a `SwitchTouchView`. If the listener has
+ * skipped again since, the track stays silent until the next one replaces it.
+ *
+ * - `declined`: nothing changed, load the track as usual.
+ * - `promoted`: it is the current track, paused: start it with `play()`.
+ * - `started`: no `play()` is due.
+ */
+export async function startPreparedTrack(
+  id: number,
+  expectedIncomingMediaId: string,
+  expectedIncomingUrl: string,
+  switchAt?: number,
+): Promise<'declined' | 'promoted' | 'started'> {
+  if (!canStartPreparedTrack()) {
+    return (await promotePreparedTrack(id, expectedIncomingMediaId, expectedIncomingUrl)) ? 'promoted' : 'declined';
+  }
+  const answer = await TrackPlayer.startPreparedTrack(id, expectedIncomingMediaId, expectedIncomingUrl, switchAt ?? 0);
+  return answer === 2 ? 'started' : answer === 1 ? 'promoted' : 'declined';
+}
+
+/** False on iOS, and on an Android app built before startPreparedTrack. */
+export function canStartPreparedTrack(): boolean {
+  return Platform.OS === 'android' && typeof TrackPlayer.startPreparedTrack === 'function';
+}
+
+/**
+ * The finger that landed on a SwitchTouchView did not press its button: it slid off, or began a
+ * drag. The player stops waiting for a skip. Nothing to do on iOS and on older Android apps.
+ */
+export async function dropSwitchTouch(): Promise<void> {
+  if (Platform.OS === 'android' && typeof TrackPlayer.dropSwitchTouch === 'function') {
+    await TrackPlayer.dropSwitchTouch();
+  }
+}
+
 export async function crossFadePrepare(previous = false, seekTo = 0) {
   TrackPlayer.crossFadePrepare(previous, seekTo);
 }

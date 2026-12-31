@@ -23,6 +23,7 @@ import type { RemoteSearchEvent } from './RemoteSearchEvent';
 import type { RemoteSeekEvent } from './RemoteSeekEvent';
 import type { RemoteSetRatingEvent } from './RemoteSetRatingEvent';
 import type { RemoteSkipEvent } from './RemoteSkipEvent';
+import type { RemoteSwitchEvent } from './RemoteSwitchEvent';
 import type { PlaybackAnimatedVolumeChangedEvent } from './PlaybackAnimatedVolumeChangedEvent';
 import type { RemoteBrowseEvent } from './RemoteBrowseEvent';
 import type { RemoteCustomActionEvent } from './RemoteCustomActionEvent';
@@ -51,8 +52,8 @@ export type EventPayloadByEvent = {
   [Event.RemotePause]: never;
   [Event.RemoteStop]: never;
   [Event.RemoteSkip]: RemoteSkipEvent;
-  [Event.RemoteNext]: never;
-  [Event.RemotePrevious]: never;
+  [Event.RemoteNext]: RemoteSwitchEvent;
+  [Event.RemotePrevious]: RemoteSwitchEvent;
   [Event.RemoteJumpForward]: RemoteJumpForwardEvent;
   [Event.RemoteJumpBackward]: RemoteJumpBackwardEvent;
   [Event.RemoteSeek]: RemoteSeekEvent;

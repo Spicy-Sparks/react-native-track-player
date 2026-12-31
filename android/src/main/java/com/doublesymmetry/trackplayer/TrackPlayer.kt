@@ -29,5 +29,8 @@ class TrackPlayer : BaseReactPackage() {
     }
 
     override fun createViewManagers(reactContext: ReactApplicationContext) =
-        listOf<com.facebook.react.uimanager.ViewManager<*, *>>(com.doublesymmetry.trackplayer.video.TrackPlayerVideoViewManager())
+        listOf<com.facebook.react.uimanager.ViewManager<*, *>>(
+            com.doublesymmetry.trackplayer.video.TrackPlayerVideoViewManager(),
+            com.doublesymmetry.trackplayer.touch.SwitchTouchViewManager(),
+        )
 }
