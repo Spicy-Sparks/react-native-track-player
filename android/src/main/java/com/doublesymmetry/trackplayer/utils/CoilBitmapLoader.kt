@@ -6,10 +6,12 @@ import android.graphics.BitmapFactory
 import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
 import android.os.Build
+import androidx.annotation.VisibleForTesting
 import androidx.media3.common.util.BitmapLoader
 import androidx.media3.common.util.Util.isBitmapFactorySupportedMimeType
 import androidx.media3.common.util.UnstableApi
 import coil.ImageLoader
+import coil.memory.MemoryCache
 import coil.request.ImageRequest
 import com.lovegaoshi.kotlinaudio.utils.getEmbeddedBitmap
 import com.google.common.util.concurrent.ListenableFuture
@@ -28,7 +30,19 @@ class CoilBitmapLoader @Inject constructor(
 ) : BitmapLoader {
 
     private val scope = MainScope()
-    private val imageLoader = ImageLoader(context)
+
+    // The session shows one cover at a time and asks for the next and the previous one. Coil's own
+    // limit is a fifth of the app's heap, 102 MB with largeHeap: some 65 covers that stayed in memory
+    // while music played in the background, when Android chooses which app to close (124ckhdhu4h).
+    @VisibleForTesting
+    internal val imageLoader = ImageLoader.Builder(context)
+        .memoryCache {
+            val coilLimit = MemoryCache.Builder(context).build().maxSize
+            MemoryCache.Builder(context)
+                .maxSizeBytes(minOf(coilLimit, MAX_COVER_CACHE_BYTES))
+                .build()
+        }
+        .build()
 
     override fun supportsMimeType(mimeType: String): Boolean {
         return isBitmapFactorySupportedMimeType(mimeType)
@@ -65,5 +79,11 @@ class CoilBitmapLoader @Inject constructor(
         }
         bitmap ?: Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888)
 
+    }
+
+    companion object {
+        /** About 15 covers of 640x640. Older ones are read again from Coil's disk cache. */
+        @VisibleForTesting
+        internal const val MAX_COVER_CACHE_BYTES = 24 * 1024 * 1024
     }
 }
